@@ -56,6 +56,7 @@ test('Electron opens KPay History and uploads a burst of receipts across two USB
 const fs = require('node:fs');
 const path = require('node:path');
 const { homeXML, historyXML, receiptXML } = require(${JSON.stringify(require.resolve('./android-receipt-fixture.cjs'))});
+const { activities, kbzpayHome } = require(${JSON.stringify(require.resolve('./android-bank-app-fixture.cjs'))});
 const args = process.argv.slice(2);
 const phones = JSON.parse(fs.readFileSync(process.env.FAKE_ADB_PHONES, 'utf8'));
 if (args[0] === 'devices' && args[1] === '-l') {
@@ -104,6 +105,10 @@ if (args[0] === 'devices' && args[1] === '-l') {
     console.log('mWakefulness=' + (phone.asleep && !fs.existsSync(wakeFile) ? 'Asleep' : 'Awake'));
   }
   else if (command === 'shell dumpsys trust') console.log('User 0 (current) deviceLocked=' + Boolean(phone.locked));
+  else if (command === 'shell dumpsys activity -p com.kbzbank.kpaycustomer activities') {
+    // Only asks which pages are open. It does nothing on the screen.
+    console.log(activities(outside ? {} : kbzpayHome, 'com.kbzbank.kpaycustomer'));
+  }
   else if (command.startsWith('shell am start ') && outside && !phone.locked && command.endsWith('-p com.kbzbank.kpaycustomer')) {
     fs.writeFileSync(state + '.launched', 'yes');
   }
@@ -271,7 +276,7 @@ if (args[0] === 'devices' && args[1] === '-l') {
     await nameField.fill('');
     await page.getByRole('button', { name: 'Save name' }).click();
     await page.getByRole('button', { name: /Rename Galaxy A · TEST-SAMSUNG-B/ }).waitFor();
-    const accountPicker = page.getByLabel('KPay receiving account');
+    const accountPicker = page.getByRole('combobox', { name: /^Receiving account/ });
     const phonePicker = page.getByRole('combobox', { name: /^USB phone/ });
     assert.equal(await phonePicker.locator('option', { hasText: 'Front desk' }).getAttribute('value'), phoneA.serial);
     await phonePicker.selectOption(phoneA.serial);

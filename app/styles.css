@@ -60,7 +60,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   gap: 13px; margin: 0; padding: 0; list-style: none;
 }
 .dashboard-phone {
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-row: span 3; grid-template-rows: subgrid; row-gap: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-row: span 2; grid-template-rows: subgrid; row-gap: 0;
   background: var(--white); border: 1px solid var(--line); border-radius: 10px;
 }
 .phone-heading {
@@ -68,14 +68,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   gap: 10px; padding: 11px 15px; font-size: 15px; overflow-wrap: anywhere;
 }
 .phone-info, .wallet-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
-.open-banks:disabled {
+.phone-heading .btn {
   display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; min-height: 32px; font-size: 12px;
-  color: #446860; border-color: #c9e0d9; background: #eff7f4; opacity: 1;
 }
-.open-banks::after { content: '↗'; font-size: 15px; line-height: 1; }
-.phone-heading:has(.usb-badge:not([data-state="device"])) .open-banks {
-  background: #f5f7f9; color: #647585; border-color: #e0e6eb;
-}
+.open-bank { color: #1f5a4f; border-color: #c9e0d9; background: #eff7f4; }
+.open-bank:hover:not(:disabled) { background: #e2f0eb; }
+.open-bank::after { content: '↗'; font-size: 15px; line-height: 1; }
+.open-bank:disabled { background: #f5f7f9; color: #647585; border-color: #e0e6eb; opacity: 1; }
+.phone-unpaired { padding: 15px 16px; border-top: 1px solid #e8edf1; }
 .wallet-panel {
   display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px;
   padding: 15px 16px; border-top: 1px solid #e8edf1;
@@ -95,10 +95,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .dashboard-phone-details { display: grid; gap: 3px; overflow-wrap: anywhere; font-size: 12px; }
 .dashboard-phone-details:not(:empty) { margin-top: 4px; }
 .dashboard-phone-details .text-button { justify-self: start; text-align: left; }
-@media (min-width: 900px) {
-  .dashboard-phone:only-child { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-row: span 2; }
-  .dashboard-phone:only-child .wallet-panel + .wallet-panel { border-left: 1px solid #e8edf1; }
-}
 .account-note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .usb-badge {
   display: inline-flex; align-items: center; gap: 5px; border-radius: 5px; padding: 3px 6px;
@@ -116,6 +112,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 .setup-card h2 { font-size: 14px; color: #22463e; }
 .setup-card p { color: #455f58; font-size: 13px; margin-top: 4px; }
+.app-warning {
+  margin-bottom: 15px; padding: 14px 17px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center; gap: 13px; background: #fff8ea; border: 1px solid #efd9ab; border-radius: 10px;
+}
+.app-warning .stat-icon { color: #8a5a12; background: #fdebc8; }
+.app-warning h2 { font-size: 14px; color: #5f3f0c; }
+.app-warning ul { margin: 4px 0 0; padding: 0; list-style: none; display: grid; gap: 2px; }
+.app-warning li { font-size: 13px; line-height: 1.5; color: #6d4c17; overflow-wrap: anywhere; }
 .payments { border: 1px solid var(--line); border-radius: 12px; background: var(--white); margin-top: 19px; overflow: hidden; }
 .payments-heading { padding: 19px 19px 13px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .payments-heading h2 { font-size: 21px; letter-spacing: -.02em; }

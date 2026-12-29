@@ -10,6 +10,9 @@ const { BATCH_SIZE, flush, refreshStatuses } = require('./sync.cjs');
 const { digest, manualFields, parseReceipt, ready, receiptMatches, keyFor } = require('./payments.cjs');
 const { depositBatch, retryDelay, RECOVERY_INTERVAL } = require('./deposit-history.cjs');
 const { createDepositMonitor } = require('./deposit-performance.cjs');
+const { bankAppState, openBankApp } = require('./bank-apps.cjs');
+const { KBZPAY, WAVEPAY, WALLETS } = require('./wallets.cjs');
+const { createWaveMonitor } = require('./wavepay-monitor.cjs');
 const phone = require('./phone.cjs');
 
 const ORIGIN = 'bank-monitor://desktop';
@@ -18,6 +21,7 @@ const TAP_INTERVAL = 4 * 60_000;
 const STATUS_REFRESH_INTERVAL = 15_000;
 const MAX_SCREENSHOT = 5 * 1024 * 1024;
 const PAYOUT_POLL_INTERVAL = 5_000;
+const APP_CHECK_INTERVAL = 5_000;
 const PAYOUT_RECEIPT_WINDOW = 30 * 60_000;
 const WAITING_FOR_PIN = 'KBZPay is waiting for PIN entry on this phone';
 
@@ -33,7 +37,9 @@ const phoneQueues = new Map();
 const notificationReads = new Map();
 const receiptChecks = new Map();
 let depositMonitor;
+let waveMonitor;
 const payoutChecks = new Map();
+const appChecks = new Map();
 let monitoring = true;
 let serverStatus = 'Connect to MyanFlix in Settings';
 let accounts = [];
@@ -80,26 +86,29 @@ async function refreshAccounts() {
 }
 
 function accountNoteOptions() {
-  const { baseUrl, pairings } = ledger.state.settings;
+  const { baseUrl } = ledger.state.settings;
   const options = new Map(
-    pairings
+    ledger
+      .pairedAccounts()
       .filter(account => account.baseUrl === baseUrl)
-      .map(account => [account.paymentAccountId, account.accountLabel]),
+      .map(account => [account.paymentAccountId, { label: account.accountLabel, wallet: account.wallet }]),
   );
   for (const account of accounts) {
     const label =
       [account.subname, account.accountName, account.accountNumber].filter(Boolean).join(' · ') || account.type;
-    options.set(account.id, label);
+    options.set(account.id, { label, wallet: account.wallet });
   }
   return options;
 }
 
 function snapshot() {
-  const { baseUrl, monitorSerial, pairings, phoneNames = {} } = ledger.state.settings;
-  const noteAccounts = [...accountNoteOptions()].map(([paymentAccountId, label]) => ({
+  const { baseUrl, monitorSerial, phoneNames = {} } = ledger.state.settings;
+  const pairings = ledger.pairedAccounts();
+  const noteAccounts = [...accountNoteOptions()].map(([paymentAccountId, { label, wallet }]) => ({
     paymentAccountId,
     label,
-    notes: ledger.accountNote({ baseUrl, paymentAccountId }),
+    walletName: WALLETS[wallet].name,
+    notes: ledger.accountNote({ baseUrl, paymentAccountId, wallet }),
   }));
   const notesByAccount = new Map(noteAccounts.map(account => [account.paymentAccountId, account.notes]));
   const rows = ledger.state.rows.map(({ evidence, key, conflictingKey, nextAttempt, attempts, ...row }) => ({
@@ -117,26 +126,38 @@ function snapshot() {
     if (devices.has(serial)) continue;
     devices.set(serial, {
       serial,
-      model: seenPhones.get(serial) ?? ledger.pairingFor(serial)?.model,
+      model: seenPhones.get(serial) ?? ledger.accountOn(serial)?.model,
       state: phoneStatus.available ? 'disconnected' : 'unknown',
       label: phoneStatus.available ? 'USB disconnected' : phoneStatus.label,
     });
   }
   const phones = [...devices.values()].map(device => {
-    const pairing = ledger.pairingFor(device.serial);
+    const pairing = ledger.accountOn(device.serial);
     const notes = pairing?.baseUrl === baseUrl ? notesByAccount.get(pairing.paymentAccountId) : undefined;
-    const tap = monitoring && device.state === 'device' ? keepAwake.get(device.serial) : undefined;
-    const receipt = receiptChecks.get(device.serial);
-    const receiptStatus =
-      monitoring && device.state === 'device' && receipt?.transportId === device.transportId
+    const connected = device.state === 'device';
+    // A phone that moved to the other bank app must not keep showing the last
+    // messages of the first one.
+    const kbzpay = pairing?.wallet === KBZPAY.id;
+    const wave = monitoring && connected && pairing?.wallet === WAVEPAY.id ? waveMonitor.statusOf(device) : undefined;
+    const tap = wave ? wave.tap : monitoring && connected && kbzpay ? keepAwake.get(device.serial) : undefined;
+    const receipt = kbzpay ? receiptChecks.get(device.serial) : undefined;
+    const receiptStatus = wave
+      ? wave.receiptStatus
+      : monitoring && connected && receipt?.transportId === device.transportId
         ? receipt?.label
         : undefined;
-    const payoutStatus = device.state === 'device' ? payoutChecks.get(device.serial)?.label : undefined;
+    const payoutStatus = connected && kbzpay ? payoutChecks.get(device.serial)?.label : undefined;
+    const app = connected && pairing ? appCheckFor(device, pairing) : undefined;
     return {
       ...device,
       name: ledger.phoneNameFor(device.serial),
-      pairing: pairing && { ...pairing, notes: notes ?? '' },
-      pinSaved: Boolean(pairing && ledger.encryptedAccountPin(pairing)),
+      pairing: pairing && { ...pairing, walletName: WALLETS[pairing.wallet].name, notes: notes ?? '' },
+      // WavePay's own pages tell whether it waits for a person. Android does not.
+      bankApp: app && {
+        state: app.state === 'open' && wave?.needsPerson ? 'attention' : app.state,
+        opening: app.opening,
+      },
+      pinSaved: Boolean(kbzpay && ledger.encryptedAccountPin(pairing)),
       tap: tap && { label: tap.label, nextAt: tap.nextAt },
       receiptStatus,
       payoutStatus,
@@ -146,7 +167,11 @@ function snapshot() {
     baseUrl,
     monitorSerial,
     pairings,
-    accounts: accounts.map(account => ({ ...account, notes: notesByAccount.get(account.id) ?? '' })),
+    accounts: accounts.map(account => ({
+      ...account,
+      walletName: WALLETS[account.wallet].name,
+      notes: notesByAccount.get(account.id) ?? '',
+    })),
     noteAccounts,
     tokenSaved: Boolean(token),
     phones,
@@ -191,10 +216,20 @@ function requireVisibleImage(buffer) {
   if (brightest - darkest < 60) throw new Error('KPay’s screen image is blank or protected.');
 }
 
+function pictureShows(png) {
+  if (png.length > MAX_SCREENSHOT) return false;
+  try {
+    requireVisibleImage(png);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function installHandlers() {
   register('snapshot', snapshot);
   register('name-phone', ({ phoneSerial, name }) => {
-    if (!seenPhones.has(phoneSerial) && !ledger.pairingFor(phoneSerial) && !ledger.phoneNameFor(phoneSerial)) {
+    if (!seenPhones.has(phoneSerial) && !ledger.accountOn(phoneSerial) && !ledger.phoneNameFor(phoneSerial)) {
       throw new Error('Connect the phone by USB before naming it.');
     }
     ledger.setPhoneName(phoneSerial, name);
@@ -237,10 +272,11 @@ function installHandlers() {
     return snapshot();
   });
   register('save-account-note', ({ baseUrl, paymentAccountId, notes }) => {
-    if (baseUrl !== ledger.state.settings.baseUrl || !accountNoteOptions().has(paymentAccountId)) {
+    const account = accountNoteOptions().get(paymentAccountId);
+    if (baseUrl !== ledger.state.settings.baseUrl || !account) {
       throw new Error('Choose a bank account from the current MyanFlix connection.');
     }
-    ledger.setAccountNote({ baseUrl, paymentAccountId }, notes);
+    ledger.setAccountNote({ baseUrl, paymentAccountId, wallet: account.wallet }, notes);
     return snapshot();
   });
   register('refresh-accounts', async () => {
@@ -285,7 +321,7 @@ function installHandlers() {
     ledger.updateSettings({
       baseUrl,
       tokenEncrypted,
-      pairings: baseUrl !== settings.baseUrl ? [] : ledger.state.settings.pairings,
+      ...(baseUrl !== settings.baseUrl && { pairings: [], wavePairings: [] }),
     });
     token = nextToken;
     accounts = nextAccounts;
@@ -302,23 +338,25 @@ function installHandlers() {
       const generation = syncGeneration;
       await refreshAccounts();
       const selected = accounts.find(row => row.id === paymentAccountId);
-      if (!selected) throw new Error('Choose an active KPay receiving account from the server.');
+      if (!selected) throw new Error('Choose an active receiving account from the server.');
       const current = await currentUsb(phoneSerial);
       if (generation !== syncGeneration)
         throw new Error('MyanFlix connection changed. Choose the receiving account again.');
       const currentSettings = ledger.state.settings;
-      const prior = ledger.pairingFor(phoneSerial);
+      const prior = ledger.accountOn(phoneSerial);
       const pending = ledger.payoutFor(phoneSerial);
       if (pending && (pending.paymentAccountId !== selected.id || pending.baseUrl !== currentSettings.baseUrl)) {
         throw new Error('Reconcile the pending withdrawal before pairing this phone to another account.');
       }
-      ledger.pairAccount({
+      const account = {
         phoneSerial,
         model: current.model,
         paymentAccountId: selected.id,
         baseUrl: currentSettings.baseUrl,
         accountLabel: [selected.subname, selected.accountName].filter(Boolean).join(' · ') || selected.type,
-      });
+      };
+      if (selected.wallet === WAVEPAY.id) ledger.pairWaveAccount(account);
+      else ledger.pairAccount(account);
       if (prior?.paymentAccountId !== selected.id || prior.baseUrl !== currentSettings.baseUrl) {
         keepAwake.delete(phoneSerial);
         pairingGenerations.set(phoneSerial, (pairingGenerations.get(phoneSerial) ?? 0) + 1);
@@ -327,6 +365,7 @@ function installHandlers() {
       return snapshot();
     }),
   );
+  register('open-bank-apps', openBankApps);
   register('set-monitoring', value => {
     if (monitoring !== (value === true)) monitoringGeneration++;
     monitoring = value === true;
@@ -434,6 +473,92 @@ function connectedDevice(serial, transportId) {
   return phoneStatus.phones.find(
     item => item.serial === serial && item.transportId === transportId && item.state === 'device',
   );
+}
+
+function appCheckFor({ serial, transportId }, account) {
+  const check = appChecks.get(serial);
+  return check?.transportId === transportId && check.paymentAccountId === account.paymentAccountId ? check : undefined;
+}
+
+// Asks the phone, without touching its screen, whether its bank app is open.
+async function checkBankApp(device) {
+  const account = ledger.accountOn(device.serial);
+  if (!account) return;
+  // Leave the phone alone while a withdrawal is on its screen. The payout
+  // checks its own pages.
+  if (payoutOwnsScreen(device.serial)) {
+    appChecks.delete(device.serial);
+    return;
+  }
+  const previous = appCheckFor(device, account);
+  if (previous?.running || previous?.nextAt > Date.now()) return;
+  const check = {
+    transportId: device.transportId,
+    paymentAccountId: account.paymentAccountId,
+    state: previous?.state,
+    running: true,
+  };
+  appChecks.set(device.serial, check);
+  try {
+    check.state = await bankAppState(device.serial, WALLETS[account.wallet]);
+  } catch {
+    // An unanswered check is no reason to warn: the USB status covers that.
+    check.state = undefined;
+  }
+  check.running = false;
+  check.nextAt = Date.now() + APP_CHECK_INTERVAL;
+}
+
+async function openBankApps(phoneSerial) {
+  const devices = phoneStatus.phones.filter(
+    device =>
+      device.state === 'device' &&
+      ledger.accountOn(device.serial) &&
+      (phoneSerial === undefined || device.serial === phoneSerial),
+  );
+  if (!devices.length) throw new Error('Connect a phone by USB and choose its bank account in Settings first.');
+  return Promise.all(devices.map(openAppOn));
+}
+
+// Resolves to the app's state, 'busy' (a withdrawal is using the phone) or
+// 'failed' (the phone did not answer).
+async function openAppOn(device) {
+  const { serial, transportId } = device;
+  const account = ledger.accountOn(serial);
+  const wallet = WALLETS[account.wallet];
+  const result = state => ({ phoneSerial: serial, app: wallet.name, state });
+  // A withdrawal keeps the screen until its receipt is saved. Never bring
+  // anything to the front in the middle of one.
+  const free = () =>
+    !payoutOwnsScreen(serial) &&
+    Boolean(connectedDevice(serial, transportId)) &&
+    ledger.accountOn(serial)?.paymentAccountId === account.paymentAccountId;
+  if (payoutOwnsScreen(serial)) return result('busy');
+  const check = {
+    transportId,
+    paymentAccountId: account.paymentAccountId,
+    state: appCheckFor(device, account)?.state,
+    running: true,
+    opening: true,
+  };
+  appChecks.set(serial, check);
+  try {
+    const state = await withPhone(serial, () => (free() ? openBankApp(serial, wallet, free) : undefined));
+    if (!state) return result(payoutOwnsScreen(serial) ? 'busy' : 'failed');
+    check.state = state;
+    // Let the four-minute tap start on the opened app now, not minutes later.
+    if (state === 'open') {
+      keepAwake.delete(serial);
+      waveMonitor.lookAgain(serial);
+    }
+    return result(state);
+  } catch {
+    return result('failed');
+  } finally {
+    check.running = false;
+    check.opening = false;
+    check.nextAt = Date.now() + APP_CHECK_INTERVAL;
+  }
 }
 
 async function readNotifications({ serial, transportId }) {
@@ -803,15 +928,22 @@ async function checkPhones() {
   const previous = phoneStatus.phones;
   phoneStatus = await phone.usbStatus();
   for (const device of phoneStatus.phones) {
-    device.model ??= seenPhones.get(device.serial) ?? ledger.pairingFor(device.serial)?.model;
+    device.model ??= seenPhones.get(device.serial) ?? ledger.accountOn(device.serial)?.model;
     seenPhones.set(device.serial, device.model);
   }
   for (const [serial, tap] of keepAwake) {
     if (!connectedDevice(serial, tap.transportId)) keepAwake.delete(serial);
   }
   if (!monitoring) return;
+  waveMonitor.sendOverdue();
   for (const device of phoneStatus.phones.filter(item => item.state === 'device')) {
     const { serial, transportId } = device;
+    void checkBankApp(device);
+    if (ledger.wavePairingFor(serial)) {
+      waveMonitor.check(device);
+      continue;
+    }
+    // Everything below reads KBZPay, which a WavePay phone does not have.
     const before = previous.find(
       item => item.serial === serial && item.transportId === transportId && item.state === 'device',
     );
@@ -899,12 +1031,20 @@ function openWindow() {
 async function launch() {
   ledger = new Ledger(app.getPath('userData'));
   depositMonitor = createDepositMonitor(app.getPath('userData'));
+  waveMonitor = createWaveMonitor({
+    ledger,
+    withPhone,
+    connectedDevice,
+    isMonitoring: () => monitoring,
+    pictureShows,
+    sync,
+  });
 
   const envApi = baseUrlOf(process.env.BANK_MONITOR_API_URL ?? 'http://localhost:3001/api');
   if (
     process.env.BANK_MONITOR_API_URL &&
     ledger.state.rows.length === 0 &&
-    !ledger.state.settings.pairings.length &&
+    !ledger.pairedAccounts().length &&
     !ledger.state.settings.tokenEncrypted
   ) {
     ledger.updateSettings({ baseUrl: envApi });

@@ -99,4 +99,4 @@ function parseNotifications(output, now = Date.now()) {
   return { events: [...alerts.values()].sort((a, b) => a.postedAt - b.postedAt), hidden };
 }
 
-module.exports = { KPAY, parseNotifications };
+module.exports = { KPAY, RECORD, getExtras, parseNotifications };

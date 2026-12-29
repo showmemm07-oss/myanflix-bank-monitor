@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { digest, parseReceipt, ready, keyFor } = require('./payments.cjs');
+const { KBZPAY, WAVEPAY } = require('./wallets.cjs');
 
 function writeAtomic(file, data, syncDirectory = false) {
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -67,8 +68,28 @@ class Ledger {
     this.change(state => Object.assign(state.settings, fields));
   }
 
+  // The KBZPay account on this phone. Every KBZPay step (alerts, receipts,
+  // taps, payouts) starts here, and WavePay phones are kept in a list of their
+  // own, so those steps can never run on a WavePay phone.
   pairingFor(serial) {
     return this.state.settings.pairings.find(account => account.phoneSerial === serial);
+  }
+
+  wavePairingFor(serial) {
+    return this.state.settings.wavePairings?.find(account => account.phoneSerial === serial);
+  }
+
+  // The one bank account a phone holds, in whichever app.
+  accountOn(serial) {
+    const kbzpay = this.pairingFor(serial);
+    if (kbzpay) return { ...kbzpay, wallet: KBZPAY.id };
+    const wavepay = this.wavePairingFor(serial);
+    return wavepay && { ...wavepay, wallet: WAVEPAY.id };
+  }
+
+  pairedAccounts() {
+    const { pairings, wavePairings = [] } = this.state.settings;
+    return [...pairings, ...wavePairings].map(account => this.accountOn(account.phoneSerial));
   }
 
   encryptedAccountPin(account) {
@@ -85,9 +106,9 @@ class Ledger {
     });
   }
 
-  accountNote({ baseUrl, paymentAccountId }) {
+  accountNote({ baseUrl, paymentAccountId, wallet }) {
     const key = digest('account-note', baseUrl, paymentAccountId);
-    return this.state.settings.accountNotes?.[key] ?? '';
+    return this.state.settings[notesFor(wallet)]?.[key] ?? '';
   }
 
   setAccountNote(account, value) {
@@ -97,10 +118,11 @@ class Ledger {
     const note = value.trim();
     if (note === this.accountNote(account)) return;
     const key = digest('account-note', account.baseUrl, account.paymentAccountId);
+    const field = notesFor(account.wallet);
     this.change(state => {
-      state.settings.accountNotes ??= {};
-      if (note) state.settings.accountNotes[key] = note;
-      else delete state.settings.accountNotes[key];
+      state.settings[field] ??= {};
+      if (note) state.settings[field][key] = note;
+      else delete state.settings[field][key];
     });
   }
 
@@ -199,10 +221,7 @@ class Ledger {
         }
         let rowId = capture.keys.map(key => state.captures[key]).find(Boolean);
         if (!rowId) {
-          const parsed = parseReceipt(alert.text);
-          const fields = parsed?.incoming && !parsed.multipleCodes ? parsed : {};
-          const { incoming, multipleCodes, ...details } = fields;
-          const row = this.add(state, account, details, {
+          const row = this.add(state, account, alert.fields ?? kbzpayFields(alert.text), {
             text: alert.text.slice(0, 8000),
             postedAt: new Date(alert.postedAt).toISOString(),
             source: 'Phone alert',
@@ -222,6 +241,8 @@ class Ledger {
       const index = pairings.findIndex(pairing => pairing.phoneSerial === account.phoneSerial);
       if (index === -1) pairings.push(account);
       else pairings[index] = account;
+      const { wavePairings } = state.settings;
+      if (wavePairings) state.settings.wavePairings = withoutPhone(wavePairings, account.phoneSerial);
       const waiting = state.rows.filter(row => row.status === 'unassigned' && row.phoneSerial === account.phoneSerial);
       if (!waiting.length) return;
       const assigned = new Map();
@@ -237,6 +258,13 @@ class Ledger {
       for (const [key, id] of Object.entries(state.captures)) {
         if (assigned.has(id)) state.captures[key] = assigned.get(id);
       }
+    });
+  }
+
+  pairWaveAccount(account) {
+    this.change(({ settings }) => {
+      settings.pairings = withoutPhone(settings.pairings, account.phoneSerial);
+      settings.wavePairings = [...withoutPhone(settings.wavePairings ?? [], account.phoneSerial), account];
     });
   }
 
@@ -317,7 +345,7 @@ class Ledger {
       state.rows.splice(index, 1);
       const merged = this.add(state, {
         paymentAccountId: row.paymentAccountId, phoneSerial: row.phoneSerial,
-        baseUrl: row.baseUrl, accountLabel: row.accountLabel,
+        baseUrl: row.baseUrl, accountLabel: row.accountLabel, ...(row.wallet && { wallet: row.wallet }),
       }, fields, { ...pickCapture(row), evidence });
       if (merged.conflictingKey) {
         throw new Error('That Txn ID already exists with different receipt details.');
@@ -345,6 +373,24 @@ class Ledger {
   saveEvidence(token, data) {
     writeAtomic(this.evidenceFile(token), data);
   }
+}
+
+// WavePay alerts arrive already read, with their own `fields`.
+function kbzpayFields(text) {
+  const parsed = parseReceipt(text);
+  if (!parsed?.incoming || parsed.multipleCodes) return {};
+  const { incoming, multipleCodes, ...fields } = parsed;
+  return fields;
+}
+
+// KBZPay payouts read their PIN from `accountNotes`, so a WavePay note must
+// never be saved there.
+function notesFor(wallet) {
+  return wallet === WAVEPAY.id ? 'waveAccountNotes' : 'accountNotes';
+}
+
+function withoutPhone(pairings, serial) {
+  return pairings.filter(pairing => pairing.phoneSerial !== serial);
 }
 
 function pickCapture(row) {

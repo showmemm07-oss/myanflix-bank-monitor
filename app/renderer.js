@@ -19,6 +19,7 @@ let receipt;
 let toastTimer;
 let renderedPhones;
 let renderedDashboardPhones;
+let renderedAppWarning;
 let renderedAccountNotes;
 let refreshingAccounts = false;
 let lastAccountRefresh = 0;
@@ -70,8 +71,9 @@ function phoneName(device) {
   return `${device.name || device.model || 'Samsung'} · ${device.serial}`;
 }
 
+// Reading or pasting a receipt by hand works with KBZPay receipts only.
 function pairedPhoneOptions(connectedOnly = false) {
-  return data.phones.filter(device => device.pairing && (!connectedOnly || device.state === 'device'))
+  return data.phones.filter(device => device.pairing?.wallet === 'kbzpay' && (!connectedOnly || device.state === 'device'))
     .map(device => [device.serial, `${device.pairing.accountLabel} · ${phoneName(device)}`]);
 }
 
@@ -92,10 +94,24 @@ const phoneConnectionLabels = {
   unknown: 'Status unavailable',
 };
 
-function alertStatus(device) {
+// Why a phone's bank account cannot be used right now, and what to do about it.
+const appWarnings = {
+  closed: { status: 'Not open', detail: app => `${app} is not open.` },
+  attention: { status: 'Not ready', detail: app => `${app} is open, but not ready. Sign in or go to Home on the phone.` },
+  locked: { status: 'Phone locked', detail: () => 'The phone is locked. Unlock it.' },
+  missing: { status: 'Not installed', detail: app => `${app} is not installed on this phone.` },
+};
+
+function appWarning(device) {
+  return data.monitoring && device.state === 'device' ? appWarnings[device.bankApp?.state] : undefined;
+}
+
+function walletStatus(device) {
   if (device.state !== 'device') return 'Inactive';
+  if (device.bankApp?.opening) return 'Opening';
   if (!data.monitoring) return 'Paused';
-  if (!device.pairing) return 'Not paired';
+  const warning = appWarning(device);
+  if (warning) return warning.status;
   if (device.listening === false) return 'Check alerts';
   return device.listening ? 'Monitoring' : 'Checking';
 }
@@ -108,7 +124,9 @@ function walletPanel(name, state, details) {
   const heading = element('div', undefined, 'wallet-heading');
   const status = element('span', state, 'wallet-status');
   if (state === 'Monitoring') status.classList.add('active');
-  if (state === 'Check alerts') status.classList.add('warning');
+  if (state === 'Check alerts' || Object.values(appWarnings).some(warning => warning.status === state)) {
+    status.classList.add('warning');
+  }
   heading.append(element('strong', name), status);
   const body = element('div', undefined, 'wallet-body');
   body.append(heading);
@@ -122,7 +140,7 @@ function renderDashboardPhones() {
   const phones = data.phones.toSorted((left, right) => left.serial.localeCompare(right.serial));
   const signature = JSON.stringify(phones.map(device => [
     device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
-    alertStatus(device), device.listening === false ? device.label : undefined,
+    device.pairing && walletStatus(device), device.listening === false ? device.label : undefined,
     device.pairing?.paymentAccountId, device.pairing?.baseUrl, device.pinSaved,
     device.receiptStatus, device.tap?.label, device.payoutStatus, device.pairing?.notes,
   ]));
@@ -140,22 +158,27 @@ function renderDashboardPhones() {
     info.append(element('strong', device.name || phoneName(device)), status);
     if (device.tap?.label) info.append(element('span', device.tap.label, 'secondary'));
 
-    // Preview only until both banks can be opened on this phone.
-    const open = element('button', 'Open banks', 'btn open-banks');
+    const { pairing } = device;
+    const open = element('button', pairing ? `Open ${pairing.walletName}` : 'Choose account', 'btn');
     open.type = 'button';
-    open.disabled = true;
-    open.title = 'Opening KBZPay and WavePay together is coming soon';
-    open.setAttribute('aria-label', `Open banks on ${device.name || phoneName(device)}`);
+    open.disabled = device.state !== 'device' || Boolean(device.bankApp?.opening);
+    open.setAttribute('aria-label', `${open.textContent} on ${device.name || phoneName(device)}`);
+    open.classList.toggle('open-bank', Boolean(pairing));
+    open.addEventListener('click', () => (pairing ? openBankApps(open, device.serial) : openSettings(device.serial)));
     header.append(info, open);
+    if (!pairing) {
+      item.append(header, element('p', 'No bank account chosen for this phone yet.', 'phone-unpaired secondary'));
+      return item;
+    }
 
     const details = element('div', undefined, 'dashboard-phone-details');
-    if (device.pairing?.accountLabel) details.append(element('span', device.pairing.accountLabel, 'secondary'));
+    if (pairing.accountLabel) details.append(element('span', pairing.accountLabel, 'secondary'));
     if (device.state === 'device' && data.monitoring && device.listening === false && device.label) {
       details.append(element('span', device.label, 'wallet-warning'));
     }
-    const note = device.pairing?.notes;
+    const note = pairing.notes;
     if (note) details.append(element('span', note, 'secondary account-note-text'));
-    if (device.pairing) {
+    if (pairing.wallet === 'kbzpay') {
       const pin = element('button', device.pinSaved ? 'PIN saved · Manage' : 'PIN not saved · Add', 'text-button');
       pin.type = 'button';
       pin.setAttribute('aria-label', `${pin.textContent} for ${device.name || phoneName(device)}`);
@@ -167,9 +190,45 @@ function renderDashboardPhones() {
     }
     if (device.receiptStatus) details.append(element('span', device.receiptStatus, 'secondary'));
     if (device.payoutStatus) details.append(element('span', device.payoutStatus, 'secondary'));
-    item.append(header, walletPanel('KBZPay', alertStatus(device), details), walletPanel('WavePay', 'Coming soon'));
+    item.append(header, walletPanel(pairing.walletName, walletStatus(device), details));
     return item;
   }));
+}
+
+function renderAppWarning() {
+  const phones = data.phones.filter(appWarning);
+  const lines = phones.map(device => [device.name || phoneName(device), appWarning(device).detail(device.pairing.walletName)]);
+  const signature = JSON.stringify(lines);
+  if (signature === renderedAppWarning) return;
+  renderedAppWarning = signature;
+  $('app-warning').hidden = lines.length === 0;
+  $('app-warning-title').textContent = lines.length === 1
+    ? 'This phone’s bank account is not open yet'
+    : 'These phones’ bank accounts are not open yet';
+  $('app-warning-list').replaceChildren(...lines.map(([name, detail]) => {
+    const line = element('li');
+    line.append(element('strong', name), ` · ${detail}`);
+    return line;
+  }));
+}
+
+function openBankApps(button, phoneSerial) {
+  void action(button, async () => {
+    const results = await api('open-bank-apps', phoneSerial);
+    const phonesWith = (...states) => results.filter(result => states.includes(result.state)).map(result => {
+      const device = data.phones.find(item => item.serial === result.phoneSerial);
+      return device ? device.name || phoneName(device) : result.phoneSerial;
+    }).join(', ');
+    const waiting = phonesWith('closed', 'attention', 'locked', 'missing');
+    const busy = phonesWith('busy');
+    const failed = phonesWith('failed');
+    const lines = [];
+    if (waiting) lines.push(`${waiting}: please finish on the phone.`);
+    if (busy) lines.push(`${busy}: a withdrawal is running, so nothing was opened.`);
+    if (failed) lines.push(`${failed}: no answer. Check the USB cable.`);
+    if (!lines.length) lines.push(results.length === 1 ? `${results[0].app} is open.` : 'All bank apps are open.');
+    message(lines.join(' '), Boolean(failed));
+  });
 }
 
 function render() {
@@ -186,12 +245,16 @@ function render() {
   const accountLabel = pairedCount ? `${pairedCount} phone${pairedCount === 1 ? '' : 's'} paired` : 'No accounts paired';
   $('account-status').textContent = data.monitoring ? accountLabel : `${accountLabel} · Monitoring paused`;
   renderDashboardPhones();
+  renderAppWarning();
+  for (const button of [$('open-bank-apps'), $('app-warning-open')]) {
+    button.disabled = busyButtons.has(button) || paired.length === 0;
+  }
   $('server-status').textContent = data.syncing ? 'Syncing payments' : data.serverStatus;
   $('server-status').classList.toggle('good', data.serverStatus === 'Connected');
   $('sync-now').disabled = data.syncing || !data.tokenSaved;
   const automaticTap = data.monitoring && paired.length > 0;
   $('tap-status').textContent = automaticTap ? `Automatic on ${paired.length} phone${paired.length === 1 ? '' : 's'}`
-    : data.monitoring ? 'Waiting for a paired USB phone' : 'Monitoring paused';
+    : data.monitoring ? 'Waiting for a paired phone' : 'Monitoring paused';
   $('tap-status').classList.toggle('good', automaticTap);
   $('setup-card').hidden = Boolean(pairedCount && paired.length === connectedCount);
   if ($('settings-dialog').open) {
@@ -231,7 +294,7 @@ function render() {
   $('empty-title').textContent = data.rows.length ? 'No payments found' : 'No payments yet';
   $('empty-copy').textContent = data.rows.length
     ? 'Try a different receiving account, search or payment status.'
-    : 'KPay payment alerts will appear here when a phone is connected.';
+    : 'Payment alerts will appear here when a phone is connected.';
   page = Math.min(page, Math.max(0, Math.ceil(visible.length / PAGE_SIZE) - 1));
   const from = page * PAGE_SIZE;
   const slice = visible.slice(from, from + PAGE_SIZE);
@@ -320,14 +383,16 @@ function renderSettingsPhones(preferred) {
   $('phone-list').replaceChildren(...data.phones.map(device => {
     const row = element('li');
     row.append(element('strong', phoneName(device)), element('span', device.label, 'secondary'));
-    row.append(element('span', device.pairing?.accountLabel ?? 'Awaiting pairing', 'device-account'));
+    const account = element('span', device.pairing ? `${device.pairing.walletName} · ` : 'Awaiting pairing', 'device-account');
+    if (device.pairing) account.append(element('span', device.pairing.accountLabel));
+    row.append(account);
     const actions = element('div', undefined, 'device-actions');
     const rename = element('button', 'Rename', 'text-button');
     rename.type = 'button';
     rename.setAttribute('aria-label', `Rename ${phoneName(device)}`);
     rename.addEventListener('click', () => openPhoneName(device));
     actions.append(rename);
-    if (device.pairing) {
+    if (device.pairing?.wallet === 'kbzpay') {
       const pin = element('button', device.pinSaved ? 'Manage PIN' : 'Add PIN', 'text-button');
       pin.type = 'button';
       pin.setAttribute('aria-label', `${device.pinSaved ? 'Manage' : 'Add'} PIN for ${device.pairing.accountLabel}`);
@@ -399,10 +464,10 @@ function fillAccountOptions(preferred) {
   const control = $('pair-form').elements.account;
   $('refresh-accounts').disabled = refreshingAccounts || !data.tokenSaved;
   const options = data.accounts.map(account => [
-    account.id, [account.subname, account.accountName, account.accountNumber].filter(Boolean).join(' · ') || account.type,
+    account.id, [account.walletName, account.subname, account.accountName, account.accountNumber].filter(Boolean).join(' · '),
   ]);
   const placeholder = data.accounts.length ? 'Select a receiving account'
-    : data.tokenSaved ? 'No active KPay accounts found' : 'Connect MyanFlix to load accounts';
+    : data.tokenSaved ? 'No active KBZPay or WavePay accounts found' : 'Connect MyanFlix to load accounts';
   fillOptions(control, options, placeholder, preferred);
 }
 
@@ -436,7 +501,8 @@ function renderAccountNotes() {
     edit.type = 'button';
     edit.setAttribute('aria-label', `Edit notes for ${account.label}`);
     edit.addEventListener('click', () => openAccountNotes(account));
-    row.append(element('strong', account.label), edit, element('p', account.notes || 'No notes saved.', 'account-note-text'));
+    row.append(element('strong', `${account.walletName} · ${account.label}`), edit,
+      element('p', account.notes || 'No notes saved.', 'account-note-text'));
     return row;
   }));
 }
@@ -483,7 +549,7 @@ function openPayment(id) {
   target.replaceChildren(heading, list);
   if (row.text) {
     const raw = element('details', undefined, 'alert-text');
-    raw.append(element('summary', 'Original KPay alert'), element('pre', row.text));
+    raw.append(element('summary', 'Original phone alert'), element('pre', row.text));
     target.append(raw);
   }
   const actions = element('div', undefined, 'dialog-actions');
@@ -546,9 +612,11 @@ function openReceipt(row) {
   $('receipt-image').hidden = true;
   $('receipt-image').removeAttribute('src');
   $('receipt-title').textContent = row ? 'Complete payment receipt' : 'Read phone receipt';
-  $('receipt-note').textContent = row
-    ? 'Open the matching KPay receipt to read it from the phone, or enter the receipt details below.'
-    : 'Open one incoming KPay receipt on the phone, then choose Read receipt.';
+  $('receipt-note').textContent = !row
+    ? 'Open one incoming KPay receipt on the phone, then choose Read receipt.'
+    : row.wallet === 'wavepay'
+      ? 'Open this payment in WavePay History on the phone, then enter its details below.'
+      : 'Open the matching KPay receipt to read it from the phone, or enter the receipt details below.';
   $('receipt-fields').replaceChildren();
   if (row) drawReceiptForm(row);
   $('save-receipt').disabled = !row;
@@ -564,8 +632,9 @@ function renderReceiptPhones() {
   $('receipt-phone-label').hidden = Boolean(selectedPayment);
   const serial = selectedPayment?.phoneSerial ?? picker.value;
   const device = data.phones.find(item => item.serial === serial);
+  $('read-receipt').hidden = selectedPayment?.wallet === 'wavepay';
   $('read-receipt').disabled = busyButtons.has($('read-receipt')) || device?.state !== 'device' ||
-    !device.pairing || (Boolean(selectedPayment) && device.pairing.paymentAccountId !== selectedPayment.paymentAccountId);
+    device.pairing?.wallet !== 'kbzpay' || (Boolean(selectedPayment) && device.pairing.paymentAccountId !== selectedPayment.paymentAccountId);
 }
 
 function fillImportOptions() {
@@ -587,6 +656,9 @@ $('next').addEventListener('click', () => { page += 1; render(); });
 $('settings').addEventListener('click', () => openSettings());
 $('setup-button').addEventListener('click', () => openSettings());
 $('manage-phones').addEventListener('click', () => openSettings());
+for (const button of [$('open-bank-apps'), $('app-warning-open')]) {
+  button.addEventListener('click', () => openBankApps(button));
+}
 $('settings-dialog').addEventListener('close', closePhoneName);
 $('settings-dialog').addEventListener('close', closeAccountPin);
 $('account-notes-dialog').addEventListener('close', () => {

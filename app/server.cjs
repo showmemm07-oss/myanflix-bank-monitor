@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const { walletOf } = require('./wallets.cjs');
 
 class ServerError extends Error {
   constructor(message, status) { super(message); this.status = status; }
@@ -52,7 +53,10 @@ class Server {
   async accounts() {
     const accounts = await this.request('/accounts');
     if (!Array.isArray(accounts)) throw new Error('MyanFlix did not return a receiving account list.');
-    return accounts.filter(account => /^(?:kbz\s*pay|k\s*pay)$/i.test(account.type ?? ''));
+    return accounts.flatMap(account => {
+      const wallet = walletOf(account.type);
+      return wallet ? [{ ...account, wallet: wallet.id }] : [];
+    });
   }
 
   async match(rows) {

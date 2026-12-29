@@ -1343,6 +1343,10 @@ async function capturePendingReceipt(serial, batch, shouldCapture, canNavigate, 
 }
 
 module.exports = {
+  adb,
+  unlockedFocus,
+  screenAwake,
+  screenshot,
   usbStatus,
   notifications,
   keepScreenAwake,

@@ -3,7 +3,7 @@
   "productName": "MyanFlix Bank Monitor",
   "version": "1.0.0",
   "private": true,
-  "description": "USB-connected KBZPay inbox and MyanFlix Bank Match desktop app",
+  "description": "USB-connected KBZPay and WavePay inbox and MyanFlix Bank Match desktop app",
   "main": "app/main.cjs",
   "scripts": {
     "start": "electron .",
@@ -11,7 +11,7 @@
     "format": "prettier --write",
     "test": "node --test test/*.test.cjs",
     "start:local": "node tools/start-local.cjs",
-    "test:ui": "node --test test/electron-smoke.cjs"
+    "test:ui": "node --test test/electron-*.cjs"
   },
   "dependencies": {
     "saxes": "^6.0.0"

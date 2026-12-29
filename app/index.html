@@ -18,12 +18,24 @@
         <div><p>MyanFlix</p><h1>Bank Monitor</h1></div>
       </div>
       <div class="top-actions">
+        <button class="btn" id="open-bank-apps" disabled>Open all bank apps</button>
         <button class="btn" id="monitor-toggle">Pause monitoring</button>
         <button class="btn" id="settings">Settings</button>
       </div>
     </div>
   </header>
   <main class="shell workspace">
+    <aside class="app-warning" id="app-warning" role="status" hidden>
+      <span class="stat-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 2.8 19.5h18.4L12 4Zm0 6v4.4m0 2.6v.1"/></svg>
+      </span>
+      <div>
+        <h2 id="app-warning-title"></h2>
+        <ul id="app-warning-list"></ul>
+      </div>
+      <button class="btn primary" id="app-warning-open">Open all bank apps</button>
+    </aside>
+
     <section aria-label="Connections" class="connections">
       <article class="connection">
         <div class="stat-icon phone-icon" aria-hidden="true">
@@ -48,7 +60,7 @@
 
     <aside class="setup-card" id="setup-card" hidden>
       <div>
-        <h2>Connect and pair KPay phones</h2>
+        <h2>Connect and pair your bank phones</h2>
         <p>Connect each Samsung by USB and approve USB debugging. Choose its receiving account in Settings.</p>
       </div>
       <button class="btn primary" id="setup-button">Open setup</button>
@@ -83,7 +95,7 @@
           <div class="empty-icon" aria-hidden="true">
             <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l3-4h10l3 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Zm0 5h4l2 3h4l2-3h4"/></svg>
           </div>
-          <h3 id="empty-title">No payments yet</h3><p id="empty-copy">KPay payment alerts will appear here when the phone is connected.</p>
+          <h3 id="empty-title">No payments yet</h3><p id="empty-copy">Payment alerts will appear here when the phone is connected.</p>
         </div>
       </div>
       <div id="paging" class="paging" hidden>
@@ -104,7 +116,7 @@
     </section>
     <section class="dialog-section">
       <h3>Samsung phones</h3>
-      <p>Enable USB debugging and KPay payment notifications. Leave each paired phone unlocked and signed in. Bank Monitor opens KPay History when a receipt is ready to check.</p>
+      <p>Each phone holds one bank account, KBZPay or WavePay. Enable USB debugging and payment notifications. Leave each paired phone unlocked and signed in. Bank Monitor opens History in KBZPay or WavePay when a receipt is ready to check. Keep WavePay in English.</p>
       <ul class="device-list" id="phone-list" aria-label="USB phone status"></ul>
       <form id="phone-name-form" hidden>
         <label>Phone name (optional) <input name="phoneName" type="text" maxlength="60" placeholder="e.g. Front desk"></label>
@@ -126,7 +138,7 @@
       </form>
       <form id="pair-form">
         <label>USB phone <select name="phoneSerial" required></select></label>
-        <label>KPay receiving account <select name="account" required></select></label>
+        <label>Receiving account <select name="account" required></select></label>
         <p id="account-refresh-status" class="secondary" role="status" hidden></p>
         <div class="dialog-actions">
           <button class="btn" id="refresh-accounts" type="button">Refresh accounts</button>
