@@ -8,6 +8,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "node tools/dev.cjs",
+    "build:reader": "node tools/build-page-reader.cjs",
     "format": "prettier --write",
     "test": "node --test test/*.test.cjs",
     "start:local": "node tools/start-local.cjs",

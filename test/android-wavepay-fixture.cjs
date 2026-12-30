@@ -16,6 +16,13 @@ const TILES = {
   History: [802, 485, 1063, 775],
 };
 const home = { page: 'home', scroll: 0, listed: [], mistakes: [] };
+// For a moment after a press there is no page. Then the real phone still shows the
+// old one, and then the new one, which slides to its place. It also fades in, and
+// a picture is only complete after that.
+const NO_PAGE = 60;
+const OLD_PAGE = 150;
+const SLIDES = 300;
+const FADES_IN = 750;
 // Send Money. The keyboard of the phone pushes "Continue" up.
 const NUMBER_FIELD = [73, 426, 1007, 494];
 const AMOUNT_FIELD = [73, 859, 1007, 969];
@@ -76,7 +83,8 @@ function homePage() {
     node('widget.TextView', [350, 360, 591, 456], { id: 'tvAmount', text: '***' }),
     node('widget.ImageView', [670, 377, 738, 445], { id: 'imgEyeHome', clickable: true }),
     ...tiles,
-    node('widget.FrameLayout', [298, 1032, 1041, 1448], { id: 'cardView', clickable: true }),
+    // An advert, with a character that some programs take for the end of a line.
+    node('widget.FrameLayout', [298, 1032, 1041, 1448], { id: 'cardView', label: 'More\u2028data', clickable: true }),
   );
 }
 
@@ -145,6 +153,7 @@ function detailsPage({ listed, opened }) {
     txCode,
     status = 'SUCCESS',
     note,
+    fillsIn,
   } = payment;
   const line = (top, label, options) => node('view.View', [45, top, 1035, top + 104], { label, ...options });
   const minus = sign === '-' ? '-' : '';
@@ -155,7 +164,7 @@ function detailsPage({ listed, opened }) {
     ...(status ? [line(657, `Status\n${status}`)] : []),
     line(747, `${sign === '+' ? 'Sender' : 'Receiver'}\n${name} (****${digits})`),
     line(851, `Transaction ID\n${txCode}`, { clickable: true }),
-    line(963, `Date & Time\n${date} • ${time.padStart(8, '0')}`),
+    ...(fillsIn ? [] : [line(963, `Date & Time\n${date} • ${time.padStart(8, '0')}`)]),
     line(1068, `Amount\n${minus}${amount} Ks`),
     line(1172, 'Fees\n0.00 Ks'),
     line(1276, `Total\n${minus}${amount} Ks`),
@@ -338,6 +347,32 @@ function pageXml(wave) {
   return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${node('widget.FrameLayout', SCREEN, {}, PAGES[page](wave))}</hierarchy>`;
 }
 
+// What the phone shows at this moment. `down` is how far a new page still is from
+// its place. `oldListFor` and `fillsInAfter` are the times until the newest payment
+// is on the list and until a payment has all its lines.
+function shownNow({ wave = home, before = wave, pressedAt = 0, ...phone }) {
+  const { oldPageFor = OLD_PAGE, slidesFor = SLIDES, oldListFor = 0, fillsInAfter = 0 } = phone;
+  const time = Date.now() - pressedAt;
+  if (time < oldPageFor) return { time, wave: before, down: 0 };
+  let { listed } = wave;
+  if (wave.page === 'history' && before.page === 'home' && time < oldListFor) listed = listed.slice(1);
+  if (wave.page === 'details' && time < fillsInAfter) {
+    listed = listed.map(line => ({ ...line, status: '', fillsIn: true }));
+  }
+  const down = Math.round(ROW_HEIGHT * Math.max(0, 1 - (time - oldPageFor) / slidesFor));
+  return { time, wave: { ...wave, listed }, down };
+}
+
+// The page as a fast reader sees it.
+function movingPageXml(phone) {
+  const { time, wave, down } = shownNow(phone);
+  if (time < NO_PAGE) return 'none';
+  return pageXml(wave).replace(
+    /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/g,
+    (_, left, top, right, bottom) => `bounds="[${left},${Number(top) + down}][${right},${Number(bottom) + down}]"`,
+  );
+}
+
 // A finger on Send Money, or nothing when it hits something that Bank Monitor
 // must not press.
 function pressSendMoney(phone, wave, inside) {
@@ -411,16 +446,26 @@ function touch(phone, command) {
   const [x, y, , endY] = numbers.map(Number);
   if (action === 'swipe') {
     if (page !== 'history') return mistake();
-    const most = Math.max(0, historyLines(wave).height - (LIST[3] - LIST[1]));
+    // At its end, a list that comes in parts starts to load the next one. A swipe
+    // after that goes on into it.
+    const { later = [] } = wave;
+    const isLoaded = wave.nextPartAt <= Date.now();
+    const parts = isLoaded ? phone.listParts : 0;
+    const listed = [...wave.listed, ...later.slice(0, parts)];
+    const most = Math.max(0, historyLines({ ...wave, listed }).height - (LIST[3] - LIST[1]));
     // The real list rolls on for a moment: 1190 pixels for a swipe of 947.
-    const moved = Math.round((y - endY) * 1.257);
-    return { ...wave, scroll: Math.min(most, Math.max(0, wave.scroll + moved)) };
+    const scroll = Math.min(most, Math.max(0, wave.scroll + Math.round((y - endY) * 1.257)));
+    const startsNow = scroll === most && (isLoaded || !wave.nextPartAt);
+    const nextPartAt = startsNow ? Date.now() + (phone.partsAfter ?? 0) : isLoaded ? undefined : wave.nextPartAt;
+    return { ...wave, scroll, listed, later: later.slice(parts), nextPartAt };
   }
   if (action !== 'tap') return mistake();
   const inside = ([left, top, right, bottom]) => x >= left && x < right && y >= top && y < bottom;
   if (page === 'home') {
     if (inside(TILES.History)) {
-      return { ...wave, page: 'history', scroll: 0, listed: phone.payments ?? [], loading: phone.slowPages };
+      const { payments = [], listParts = payments.length } = phone;
+      const [listed, later] = [payments.slice(0, listParts), payments.slice(listParts)];
+      return { ...wave, page: 'history', scroll: 0, listed, later, loading: phone.slowPages };
     }
     if (inside(TILES['Send Money'])) {
       const empty = { number: '', amount: '', note: '', type: 'Account', fee: 0, balance: 1_000_000 };
@@ -435,9 +480,15 @@ function touch(phone, command) {
     return digit ? { ...wave, send: { ...send, pin: send.pin + digit } } : mistake();
   }
   if (page === 'success') return inside(GO_HOME) ? { ...wave, page: 'home' } : mistake();
-  const touched = page === 'history' ? historyLines(wave).lines.filter(({ bounds }) => inside(bounds)) : [];
+  if (page !== 'history') return mistake();
+  // The finger hits what is there at that moment, also while the page moves.
+  const { wave: shown, down } = shownNow(phone);
+  const isHit = ({ bounds: [left, top, right, bottom] }) => inside([left, top + down, right, bottom + down]);
+  const touched = historyLines(shown).lines.filter(isHit);
   if (!touched.length || touched.some(({ isDate }) => isDate)) return mistake();
-  return { ...wave, page: 'details', opened: touched[0].index, loading: phone.slowPages };
+  const { txCode } = shown.listed[touched[0].index];
+  const opened = wave.listed.findIndex(payment => payment.txCode === txCode);
+  return { ...wave, page: 'details', opened, loading: phone.slowPages };
 }
 
 function chunk(type, data) {
@@ -450,14 +501,16 @@ function chunk(type, data) {
 
 // A real PNG that carries the page it shows, so a test can tell which payment
 // a saved picture belongs to.
-function screenPicture({ wave = home, blankPictures }) {
+function screenPicture({ wave = home, blankPictures, pressedAt = 0, oldPageFor = OLD_PAGE, fillsInAfter = 0 }) {
   const [width, height] = blankPictures ? [1080, 2340] : [120, 120];
   const header = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0]);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
   const line = () => Buffer.concat([Buffer.alloc(1), blankPictures ? Buffer.alloc(width * 3) : randomBytes(width * 3)]);
   const payments = { details: wave.listed?.[wave.opened], success: wave.sent };
-  const shown = payments[wave.page]?.txCode ?? wave.page;
+  const completeAfter = Math.max(oldPageFor, fillsInAfter) + FADES_IN;
+  const early = Date.now() - pressedAt < completeAfter ? ' before it was complete' : '';
+  const shown = `${payments[wave.page]?.txCode ?? wave.page}${early}`;
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
     chunk('IHDR', header),
@@ -548,4 +601,16 @@ function payment(
   };
 }
 
-module.exports = { PACKAGE, alertList, home, node, pageXml, payment, pictureOf, press, screenPicture, typePin };
+module.exports = {
+  PACKAGE,
+  alertList,
+  home,
+  movingPageXml,
+  node,
+  pageXml,
+  payment,
+  pictureOf,
+  press,
+  screenPicture,
+  typePin,
+};

@@ -121,6 +121,19 @@ class Ledger {
     }, true);
   }
 
+  // Every payment in this account's WavePay History up to this time is known
+  // here. Kept by account, because its History moves along to a new phone.
+  historyReadTo({ baseUrl, paymentAccountId }) {
+    return this.state.settings.waveHistory?.[digest('wavepay-history', baseUrl, paymentAccountId)];
+  }
+
+  setHistoryReadTo({ baseUrl, paymentAccountId }, time) {
+    this.change(({ settings }) => {
+      settings.waveHistory ??= {};
+      settings.waveHistory[digest('wavepay-history', baseUrl, paymentAccountId)] = time;
+    });
+  }
+
   accountNote({ baseUrl, paymentAccountId, wallet }) {
     const key = digest('account-note', baseUrl, paymentAccountId);
     return this.state.settings[notesFor(wallet)]?.[key] ?? '';

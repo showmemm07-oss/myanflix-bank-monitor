@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { after, describe, test } = require('node:test');
+const { after, before, describe, test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const { parseNotifications } = require('../app/notifications.cjs');
 const { Ledger } = require('../app/ledger.cjs');
@@ -67,6 +67,21 @@ test('payment alerts that cannot be understood are reported', () => {
   assert.equal(alertsOf({ ...alert, hidden: true }).unread, 1);
   assert.equal(alertsOf({ ...alert, title: 'New movie', text: 'Watch it now', channel: 'Insider' }).unread, 0);
   assert.throws(() => parseWaveAlerts('error: closed'), /active notification list/);
+
+  // Android's limit is for everything WavePay shows, not only for payments.
+  const advert = { ...alert, id: 1, title: 'New movie', text: 'Watch it now', channel: 'Insider' };
+  assert.equal(alertsOf(alert, advert).shown, 3, 'A payment, an advert, and the line that groups them.');
+  assert.equal(alertsOf().shown, 0);
+});
+
+test('how far History was read belongs to the account, also on another phone', t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'wave-history-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const ledger = new Ledger(folder);
+  ledger.setHistoryReadTo({ ...account, phoneSerial: 'FIRST' }, 1234);
+  assert.equal(new Ledger(folder).historyReadTo({ ...account, phoneSerial: 'SECOND' }), 1234);
+  assert.equal(ledger.historyReadTo({ ...account, paymentAccountId: 'another' }), undefined);
+  assert.equal(ledger.historyReadTo({ ...account, baseUrl: 'https://other.test/api' }), undefined);
 });
 
 const pageFor = wave => pageOf(wavepay.pageXml({ ...wavepay.home, ...wave }));
@@ -147,23 +162,52 @@ test('History offers received payments that can be pressed safely', () => {
   assert.deepEqual(names(scrolled).slice(0, 3), names({ rows }), 'The same payment keeps its name.');
 
   const expected = { txCode: '5550000001', amount: 500, sender: '09770001234', postedAt: oldest + 5_000 };
-  const first = nextRow(rows, [expected], new Set());
+  const page = pageFor({ page: 'history', listed });
+  const next = (payment, ...opened) =>
+    nextRow(page, { known: [], waiting: [payment], opened: new Set(opened), since: Infinity });
+  const first = next(expected);
   assert.equal(first.y, 1093, 'The nearest in time comes first, not the newest.');
-  assert.equal(nextRow(rows, [expected], new Set([first.name])).y, 1290);
-  assert.equal(nextRow(rows, [{ ...expected, amount: 501 }], new Set()), undefined);
-  assert.equal(nextRow(rows, [{ ...expected, sender: '09770009999' }], new Set()), undefined);
-  assert.equal(nextRow(rows, [{ ...expected, postedAt: oldest - 25 * 60 * MINUTE }], new Set()), undefined);
+  assert.equal(next(expected, first.name).y, 1290);
+  assert.equal(next({ ...expected, amount: 501 }), undefined);
+  assert.equal(next({ ...expected, sender: '09770009999' }), undefined);
+  assert.equal(next({ ...expected, postedAt: oldest - 25 * 60 * MINUTE }), undefined);
+});
+
+test('History offers payments that are not known here, and no others', () => {
+  const at = '2026-12-29T09:35:05+06:30';
+  const listed = [
+    wavepay.payment('5550000001', 500, { at, kind: 'Send Money', sign: '-' }),
+    wavepay.payment('5550000002', 500, { at, kind: 'Cash In' }),
+    wavepay.payment('5550000003', 500, { at }),
+    wavepay.payment('5550000004', 500, { at }),
+    wavepay.payment('5550000005', 700, { at: '2026-12-29T09:20:05+06:30' }),
+  ].map(({ row }) => row);
+  const page = pageFor({ page: 'history', listed });
+  const since = Date.parse('2026-12-29T09:30:00+06:30');
+  const places = (knownLines, opened = []) => {
+    const known = knownLines.map(line => ({ line }));
+    const row = nextRow(page, { known, waiting: [], opened: new Set(opened), since });
+    return row && listed[page.rows.findIndex(({ name }) => name === row.name) + 1].txCode;
+  };
+  const [, first] = page.rows;
+  assert.equal(places([]), '5550000003');
+  assert.equal(places([], [first.name]), '5550000004', 'It looks the same and is another payment.');
+  assert.equal(places([first.line]), '5550000003', 'One of the two is known, so one of them is new.');
+  assert.equal(places([first.line], [first.name]), '5550000004');
+  assert.equal(places([first.line, first.line]), undefined, 'The last one came in before `since`.');
 });
 
 // Runs the real watcher against pretend phones, all at the same time.
-describe('on a phone', { concurrency: true }, () => {
+const onPhones = quick => () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'wavepay-test-'));
   const phones = pretendPhones(folder, []);
-  const before = process.env.BANK_MONITOR_ADB;
-  process.env.BANK_MONITOR_ADB = phones.adb;
+  const usual = process.env.BANK_MONITOR_ADB;
+  before(() => {
+    process.env.BANK_MONITOR_ADB = phones.adb;
+  });
   after(() => {
-    if (before === undefined) delete process.env.BANK_MONITOR_ADB;
-    else process.env.BANK_MONITOR_ADB = before;
+    if (usual === undefined) delete process.env.BANK_MONITOR_ADB;
+    else process.env.BANK_MONITOR_ADB = usual;
     fs.rmSync(folder, { recursive: true, force: true });
   });
 
@@ -174,12 +218,20 @@ describe('on a phone', { concurrency: true }, () => {
       serial,
       transport: 1,
       app: wavepayHome,
+      ...(!quick && { quickReader: false }),
       payments: payments.map(({ row }) => row),
       alerts: payments.filter(({ row }) => row.sign !== '-').map(({ alert }) => alert),
       ...phone,
     });
     const ledger = new Ledger(path.join(folder, `${serial}-data`));
     ledger.pairWaveAccount({ ...account, phoneSerial: serial });
+    // Payments that are known already, and up to when History was read.
+    const known = (options.known ?? []).map(paid => ({
+      fields: { txCode: paid.row.txCode, amount: Number(paid.row.amount), occurredAt: bankTime(paid) },
+      evidence: 'a'.repeat(64),
+    }));
+    if (known.length) ledger.addReceipts({ ...account, phoneSerial: serial, wallet: 'wavepay' }, known);
+    if (options.since) ledger.setHistoryReadTo(account, Date.parse(options.since));
     const watched = { serial, ledger, device, connected: true, monitoring: true, later: 0 };
     let queue = Promise.resolve();
     const monitor = createWaveMonitor({
@@ -196,7 +248,7 @@ describe('on a phone', { concurrency: true }, () => {
       if (!watched.monitoring) return;
       monitor.sendOverdue();
       if (watched.connected) monitor.check(device);
-    }, 120);
+    }, 400);
     t.after(async () => {
       clearInterval(timer);
       watched.monitoring = false;
@@ -207,14 +259,18 @@ describe('on a phone', { concurrency: true }, () => {
       row: txCode => ledger.state.rows.find(row => row.txCode === txCode),
       status: () => monitor.statusOf(device),
       page: () => phones.phone(serial).wave?.page ?? 'home',
-      mistakes: () => phones.phone(serial).wave?.mistakes ?? [],
+      // Also when both readers were used at the same time.
+      mistakes() {
+        const { wave, clashes = 0 } = phones.phone(serial);
+        return [...(wave?.mistakes ?? []), ...Array(clashes).fill('two readers')];
+      },
       // Without the tap on the empty spot that keeps the screen on.
       presses: () => phones.sentTo(serial).filter(command => /^input (?!tap 540 164$)/.test(command)),
       taps: () => phones.sentTo(serial).filter(command => command === 'input tap 540 164').length,
       // The payment that is really on the saved picture.
       picture: row => wavepay.pictureOf(fs.readFileSync(ledger.evidenceFile(row.evidence))),
       async until(isDone, what) {
-        const end = Date.now() + 25_000;
+        const end = Date.now() + 50_000;
         while (!isDone()) {
           if (Date.now() > end) assert.fail(`${what} · ${JSON.stringify([this.status(), device.label, this.rows()])}`);
           await delay(60);
@@ -226,6 +282,7 @@ describe('on a phone', { concurrency: true }, () => {
   const minutesAgo = (minutes, seconds = 5) =>
     new Date(Math.floor(Date.now() / MINUTE) * MINUTE - minutes * MINUTE + seconds * 1000).toISOString();
   const bankTime = ({ alert }) => new Date(Math.floor(alert.time / MINUTE) * MINUTE).toISOString();
+  const lineOf = ({ row }) => pageFor({ page: 'history', listed: [row] }).rows[0].line;
 
   test('a payment is read, pictured and queued, and the phone goes back to Home', async t => {
     const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1), note: 'payment' });
@@ -245,6 +302,7 @@ describe('on a phone', { concurrency: true }, () => {
       counterparty: 'Test Customer',
       counterpartyAccount: '09770001234',
       text: paid.alert.text,
+      historyLine: lineOf(paid),
       attempts: 0,
       nextAttempt: 0,
     });
@@ -302,6 +360,223 @@ describe('on a phone', { concurrency: true }, () => {
       assert.equal(phone.picture(phone.row(row.txCode)), row.txCode);
     }
     assert.equal(phone.presses().filter(command => command.startsWith('input swipe ')).length, 2);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  const OPEN_HISTORY = 'input tap 933 630';
+  const BACK = 'input keyevent KEYCODE_BACK';
+  const looksOf = phone => phone.presses().filter(command => command === OPEN_HISTORY).length;
+  const rowsOpened = phone =>
+    phone.presses().filter(command => command.startsWith('input tap ') && command !== OPEN_HISTORY);
+  const atRest = phone => phone.page() === 'home' && !phone.status().receiptStatus?.startsWith('Checking ');
+
+  test('payments whose alert never came are found in History, and only those', async t => {
+    const at = minutesAgo(5);
+    const other = { at, sender: '9770005555', name: 'Other Customer' };
+    const paid = [
+      wavepay.payment('5550000009', 800, other),
+      wavepay.payment('5550000008', 500, { at }),
+      wavepay.payment('5550000007', 500, { at }),
+      wavepay.payment('5550000006', 900, { at, kind: 'Send Money', sign: '-' }),
+      wavepay.payment('5550000005', 900, { at, kind: 'Cash In' }),
+      wavepay.payment('5550000004', 600, { at, status: 'PENDING' }),
+      wavepay.payment('5550000003', 700, { at }),
+      wavepay.payment('5550000002', 400, { at }),
+      wavepay.payment('5550000001', 400, { at: minutesAgo(90) }),
+    ];
+    // One alert came, for a payment that looks the same as another one.
+    const phone = watch(t, 'NO-ALERT', paid, { alerts: [paid[2].alert] }, { since: minutesAgo(60), known: [paid[6]] });
+    const found = () => phone.rows().map(row => row.txCode);
+    await phone.until(() => found().length === 5 && phone.rows().every(row => row.evidence) && atRest(phone), 'all');
+    assert.deepEqual(found().sort(), ['5550000002', '5550000003', '5550000007', '5550000008', '5550000009']);
+    const { id, key, capturedAt, evidence, ...row } = phone.row('5550000009');
+    assert.equal(phone.picture({ evidence }), '5550000009');
+    assert.deepEqual(row, {
+      ...account,
+      phoneSerial: 'NO-ALERT',
+      wallet: 'wavepay',
+      status: 'queued',
+      source: 'WavePay History',
+      txCode: '5550000009',
+      amount: 800,
+      occurredAt: bankTime(paid[0]),
+      counterparty: 'Other Customer',
+      counterpartyAccount: undefined,
+      historyLine: lineOf(paid[0]),
+      attempts: 0,
+      nextAttempt: 0,
+    });
+    for (const code of ['5550000008', '5550000007', '5550000002']) {
+      assert.equal(phone.picture(phone.row(code)), code);
+    }
+    assert.equal(phone.row('5550000007').source, 'Phone alert');
+    assert.match(phone.device.warning, /^The last payment came without an alert/);
+
+    // The next look opens only the payment that was not finished yet.
+    const before = rowsOpened(phone).length;
+    phone.later = 2 * MINUTE + 1_000;
+    await phone.until(() => looksOf(phone) === 2 && atRest(phone), 'next look');
+    assert.deepEqual(rowsOpened(phone).slice(before), ['input tap 540 1724']);
+    assert.equal(found().length, 5);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('an alert that comes late belongs to the payment that was found before it', async t => {
+    const known = wavepay.payment('5550000001', 700, { at: minutesAgo(30) });
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(5) });
+    const phone = watch(t, 'LATE', [paid, known], { alerts: [] }, { since: minutesAgo(60), known: [known] });
+    await phone.until(() => phone.row('5550001111')?.evidence && phone.device.warning && atRest(phone), 'found');
+    assert.equal(phone.row('5550001111').counterpartyAccount, undefined);
+    phones.change('LATE', { alerts: [paid.alert] });
+    await phone.until(() => phone.row('5550001111').counterpartyAccount === '09770001234', 'the sender’s number');
+    await phone.until(() => !phone.device.warning, 'no warning any more');
+    assert.equal(phone.rows().length, 2);
+    assert.equal(looksOf(phone), 1, 'There is nothing more to read.');
+  });
+
+  test('History is looked at when a phone connects, every ten minutes, and more often while alerts fail', async t => {
+    const known = wavepay.payment('5550000001', 700, { at: minutesAgo(30) });
+    const phone = watch(t, 'LOOK', [known], { alerts: [known.alert] }, { since: minutesAgo(60), known: [known] });
+    await phone.until(() => looksOf(phone) === 1 && atRest(phone), 'first look');
+    assert.equal(rowsOpened(phone).length, 1, 'Its line is not known at first, so it is opened once.');
+    phone.later = 9 * MINUTE;
+    await phone.until(() => phone.taps() === 1, 'the tap that keeps it awake');
+    assert.equal(looksOf(phone), 1);
+    phone.later = 10 * MINUTE + 5_000;
+    await phone.until(() => looksOf(phone) === 2 && atRest(phone), 'second look');
+    assert.equal(phone.device.warning, undefined);
+
+    const adverts = Array.from({ length: 39 }, (_, id) => ({
+      id,
+      title: 'New',
+      text: 'Offer',
+      channel: 'Insider',
+      time: 1,
+    }));
+    phones.change('LOOK', { alerts: adverts });
+    await phone.until(() => phone.device.warning, 'many alerts');
+    assert.equal(phone.device.warning, '40 WavePay alerts on this phone · clear them, or Android hides new ones');
+    phone.later += 2 * MINUTE + 5_000;
+    await phone.until(() => looksOf(phone) === 3 && atRest(phone), 'third look, two minutes later');
+    phones.change('LOOK', { alerts: [] });
+    await phone.until(() => !phone.device.warning, 'cleared');
+    assert.equal(rowsOpened(phone).length, 1);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('payments are found however far down the list they are', async t => {
+    const at = minutesAgo(5);
+    const sent = Array.from({ length: 40 }, (_, index) =>
+      wavepay.payment(String(5550000100 + index), 900, { at, kind: 'Send Money', sign: '-' }),
+    );
+    const paid = wavepay.payment('5550001111', 500, { at });
+    const silent = wavepay.payment('5550002222', 700, { at });
+    const old = wavepay.payment('5550000001', 700, { at: minutesAgo(90) });
+    const options = { since: minutesAgo(60), known: [old] };
+    const phone = watch(t, 'FAR', [...sent, paid, silent, old], { alerts: [paid.alert] }, options);
+    await phone.until(() => phone.rows().length === 3 && phone.rows().every(row => row.evidence), 'both');
+    for (const code of ['5550001111', '5550002222']) assert.equal(phone.picture(phone.row(code)), code);
+    await phone.until(() => atRest(phone), 'home');
+    assert.deepEqual(phone.mistakes(), []);
+    // From now on it reads down to a quarter of an hour before the newest payment.
+    assert.equal(phone.ledger.historyReadTo(account), Date.parse(bankTime(paid)) - 15 * MINUTE);
+  });
+
+  test('a payment is found after a time without internet', async t => {
+    const old = wavepay.payment('5550000001', 700, { at: minutesAgo(90) });
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(30) });
+    // WavePay shows the list as it was before.
+    const phone = watch(t, 'OFFLINE', [old], { alerts: [] }, { since: minutesAgo(60), known: [old] });
+    await phone.until(() => looksOf(phone) === 1 && atRest(phone), 'first look');
+    phones.change('OFFLINE', { payments: [paid.row, old.row] });
+    phone.later = 10 * MINUTE + 5_000;
+    await phone.until(() => phone.row('5550001111')?.evidence, 'found in the new list');
+    assert.equal(phone.picture(phone.row('5550001111')), '5550001111');
+  });
+
+  test('a page that loads again during its picture is opened once more', async t => {
+    const old = wavepay.payment('5550000001', 700, { at: minutesAgo(90) });
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(30) });
+    const sent = wavepay.payment('5550000002', 900, { at: minutesAgo(1), kind: 'Send Money', sign: '-' });
+    const listed = [sent, paid, old];
+    const options = { since: minutesAgo(60), known: [old] };
+    const phone = watch(t, 'RELOAD', listed, { alerts: [], reloadsOnPicture: 1 }, options);
+    await phone.until(() => looksOf(phone) === 1 && rowsOpened(phone).length === 1 && atRest(phone), 'first look');
+    assert.equal(phone.row('5550001111'), undefined, 'Nothing is kept without a sure picture.');
+    phone.later = 16_000;
+    await phone.until(() => phone.row('5550001111')?.evidence, 'second look');
+    assert.equal(phone.picture(phone.row('5550001111')), '5550001111');
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a list that comes in parts is read to where it was read before', async t => {
+    const at = minutesAgo(5);
+    const sent = Array.from({ length: 20 }, (_, index) =>
+      wavepay.payment(String(5550000100 + index), 900, { at, kind: 'Send Money', sign: '-' }),
+    );
+    const paid = wavepay.payment('5550001111', 500, { at });
+    const old = wavepay.payment('5550000001', 700, { at: minutesAgo(90) });
+    const options = { since: minutesAgo(60), known: [old] };
+    const phone = watch(t, 'PARTS', [...sent, paid, old], { alerts: [], listParts: 6 }, options);
+    await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'found in a later part');
+    assert.equal(looksOf(phone), 1);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a list that cannot be understood is not searched to its end', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const listed = Array.from({ length: 30 }, (_, index) => wavepay.payment(String(5550000100 + index), 900));
+    for (const { row } of [paid, ...listed]) row.date = 'Today';
+    const phone = watch(t, 'TODAY', [paid, ...listed], { alerts: [paid.alert] }, { since: minutesAgo(60) });
+    const start = phone.ledger.historyReadTo(account);
+    await phone.until(() => phone.row('5550001111')?.refused && atRest(phone), 'sent without a picture');
+    assert.deepEqual(phone.presses(), [OPEN_HISTORY, 'input tap 540 739', BACK, BACK]);
+    assert.equal(phone.row('5550001111').status, 'queued');
+    assert.equal(phone.ledger.historyReadTo(account), start, 'It does not count as read.');
+  });
+
+  test('a payout goes first, and the other payments are read after it', async t => {
+    const paid = [3, 2, 1].map(number =>
+      wavepay.payment(`555000000${number}`, number * 100, { at: minutesAgo(4 - number) }),
+    );
+    const pictures = () => phone.rows().filter(row => row.evidence).length;
+    const phone = watch(t, 'YIELD', paid, {}, { sync: () => (phone.payout = true) });
+    await phone.until(() => pictures() === 1 && phone.page() === 'home', 'the screen is free');
+    await delay(1_500);
+    assert.equal(pictures(), 1);
+    assert.ok(phone.row('5550000003').evidence, 'The newest payment was read first.');
+    phone.payout = false;
+    await phone.until(() => pictures() === 2, 'goes on');
+    phone.payout = false;
+    await phone.until(() => pictures() === 3, 'all');
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a payment that comes in during a long list does not wait for its end', async t => {
+    const at = minutesAgo(1);
+    const paid = [4, 3, 2, 1].map(number => wavepay.payment(`555000000${number}`, number * 100, { at }));
+    const order = [];
+    const done = () => phone.rows().filter(row => row.evidence);
+    const phone = watch(
+      t,
+      'QUEUE',
+      paid,
+      {},
+      {
+        sync(ledger) {
+          order.push(ledger.state.rows.filter(row => row.evidence && !order.includes(row.txCode))[0].txCode);
+          if (order.length > 1) return;
+          const now = [wavepay.payment('5550000009', 900, { at: new Date().toISOString() }), ...paid];
+          phones.change('QUEUE', { payments: now.map(({ row }) => row), alerts: now.map(({ alert }) => alert) });
+          phone.later = 90_000;
+        },
+      },
+    );
+    await phone.until(() => done().length === 5, 'five pictures');
+    assert.ok(order.indexOf('5550000009') <= 3, order.join());
+    assert.equal(order.at(-1), '5550000001');
+    for (const row of done()) assert.equal(phone.picture(row), row.txCode);
+    assert.equal(looksOf(phone), 2);
     assert.deepEqual(phone.mistakes(), []);
   });
 
@@ -454,18 +729,169 @@ describe('on a phone', { concurrency: true }, () => {
     const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
     const paused = watch(t, 'PAUSED', [paid]);
     const moved = watch(t, 'MOVED', [paid]);
-    await paused.until(() => paused.page() === 'history', 'started');
-    paused.monitoring = false;
-    await moved.until(() => moved.page() === 'history', 'started');
-    moved.ledger.pairWaveAccount({
-      ...account,
-      phoneSerial: 'MOVED',
-      paymentAccountId: '84c79ee2-026b-4218-8595-fc8c4aefcf06',
-    });
+    const onHistory = phone => phone.until(() => phone.page() === 'history', 'started');
+    await Promise.all([
+      onHistory(paused).then(() => (paused.monitoring = false)),
+      onHistory(moved).then(() =>
+        moved.ledger.pairWaveAccount({
+          ...account,
+          phoneSerial: 'MOVED',
+          paymentAccountId: '84c79ee2-026b-4218-8595-fc8c4aefcf06',
+        }),
+      ),
+    ]);
     await delay(2_500);
     assert.equal(paused.row('5550001111').evidence, undefined);
     assert.equal(paused.presses().length, 1);
     const row = moved.rows().find(item => item.paymentAccountId === account.paymentAccountId);
     assert.equal(row.evidence, undefined, 'The first account’s payment gets no picture any more.');
   });
-});
+
+  if (!quick) return;
+
+  const readerStarts = phone => phones.sentTo(phone.serial).filter(command => command.endsWith('.PageReader')).length;
+  const slowReads = phone => phones.sentTo(phone.serial).filter(command => command.startsWith('uiautomator ')).length;
+  const readNow = phone => phones.phone(phone.serial).readBy;
+
+  test('the quick reader reads a whole payment, and is closed after it', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const phone = watch(t, 'QUICK', [paid]);
+    await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'picture');
+    assert.equal(phone.picture(phone.row('5550001111')), '5550001111', 'The page was complete on the picture.');
+    // The tap that keeps the phone awake looks at Home with Android's own reader.
+    assert.deepEqual([readerStarts(phone), slowReads(phone) - phone.taps(), readNow(phone)], [1, 0, undefined]);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a list and a payment that WavePay fills in later are waited for', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const before = wavepay.payment('5550000001', 900, { at: minutesAgo(10) });
+    const phone = watch(t, 'FILLS', [paid, before], { alerts: [paid.alert], oldListFor: 1_200, fillsInAfter: 1_500 });
+    await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'picture');
+    const row = phone.row('5550001111');
+    assert.deepEqual([row.occurredAt, row.reason, phone.picture(row)], [bankTime(paid), undefined, '5550001111']);
+    assert.equal(looksOf(phone), 1, 'It was found on the first list.');
+    assert.deepEqual(rowsOpened(phone), ['input tap 540 739'], 'And no other payment was opened.');
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a list of last time with a payment that looks the same does no harm', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const before = wavepay.payment('5550000001', 500, { at: minutesAgo(2) });
+    const phone = watch(t, 'SAME', [paid, before], { alerts: [paid.alert], oldListFor: 1_200 });
+    await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'picture');
+    assert.equal(phone.picture(phone.row('5550001111')), '5550001111');
+    assert.equal(phone.rows().length, 1, 'The other one came in before this account was paired.');
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a payment is also read when the quick reader stops or hangs', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const stops = ['home', 'history', 'details'].map(stopsOn =>
+      watch(t, `STOPS-${stopsOn}`, [paid], { quickReader: { stopsOn } }),
+    );
+    const hangs = watch(t, 'HANGS', [paid], { quickReader: { hangsOn: 'history' } });
+    for (const phone of [...stops, hangs]) {
+      await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'picture');
+      assert.equal(phone.picture(phone.row('5550001111')), '5550001111');
+      assert.ok(slowReads(phone) > phone.taps(), 'Android’s own reader went on.');
+      assert.deepEqual([readerStarts(phone), looksOf(phone)], [1, 1], 'It went on from the same page.');
+      assert.deepEqual(phone.mistakes(), []);
+    }
+  });
+
+  test('a page that slides in slowly is pressed only when it stands still', async t => {
+    const at = minutesAgo(1);
+    const paid = [3, 2, 1].map(number => wavepay.payment(`555000000${number}`, number * 100, { at }));
+    const phone = watch(t, 'SLIDES', paid, { alerts: [paid[1].alert], slidesFor: 1_350 });
+    await phone.until(() => phone.row('5550000002')?.evidence && atRest(phone), 'picture');
+    assert.deepEqual(rowsOpened(phone), ['input tap 540 936'], 'The second row, where it stays.');
+    assert.equal(phone.picture(phone.row('5550000002')), '5550000002');
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('two payments in a row do not wait for each other’s pauses', async t => {
+    const first = wavepay.payment('5550000001', 500, { at: minutesAgo(1) });
+    const times = [];
+    const phone = watch(
+      t,
+      'ROW',
+      [first],
+      {},
+      {
+        sync() {
+          times.push(Date.now());
+          if (times.length > 1) return;
+          const now = [wavepay.payment('5550000002', 900, { at: new Date().toISOString() }), first];
+          phones.change('ROW', { payments: now.map(({ row }) => row), alerts: now.map(({ alert }) => alert) });
+        },
+      },
+    );
+    const labels = new Set();
+    await phone.until(() => {
+      labels.add(phone.status().receiptStatus);
+      return phone.row('5550000002')?.evidence;
+    }, 'the second one');
+    assert.ok(!labels.has('Waiting for a matching WavePay receipt'), 'There was no pause between them.');
+    assert.equal(phone.picture(phone.row('5550000002')), '5550000002');
+    assert.equal(looksOf(phone), 2);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('on a slow phone, a page that is just closing is not taken for the open one', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const phones = ['history', 'details'].map(closing =>
+      watch(t, `CLOSING-${closing}`, [paid], { quickReader: { closing }, oldPageFor: 700 }),
+    );
+    for (const phone of phones) {
+      await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'picture');
+      assert.equal(phone.presses()[0], OPEN_HISTORY, 'Back on Home would close WavePay.');
+      assert.equal(phone.picture(phone.row('5550001111')), '5550001111', 'The page was complete on the picture.');
+      assert.deepEqual(phone.mistakes(), []);
+    }
+  });
+
+  test('a list whose next part takes a while is still read to its end', async t => {
+    const at = minutesAgo(5);
+    const sent = Array.from({ length: 9 }, (_, index) =>
+      wavepay.payment(String(5550000100 + index), 900, { at, kind: 'Send Money', sign: '-' }),
+    );
+    const paid = wavepay.payment('5550001111', 500, { at });
+    const old = wavepay.payment('5550000001', 700, { at: minutesAgo(90) });
+    const options = { since: minutesAgo(60), known: [old] };
+    const phone = watch(
+      t,
+      'LATE-PARTS',
+      [...sent, paid, old],
+      { alerts: [], listParts: 9, partsAfter: 2_500 },
+      options,
+    );
+    await phone.until(() => phone.row('5550001111')?.evidence && atRest(phone), 'found in the next part');
+    assert.equal(looksOf(phone), 1);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('after a problem, a phone is read the slow way for a while', async t => {
+    const first = wavepay.payment('5550000001', 500, { at: minutesAgo(1) });
+    const phone = watch(t, 'PAUSE', [first], { quickReader: { stopsOn: 'history' } });
+    await phone.until(() => phone.row('5550000001')?.evidence && atRest(phone), 'the first one');
+    const now = [wavepay.payment('5550000002', 900, { at: new Date().toISOString() }), first];
+    phones.change('PAUSE', { payments: now.map(({ row }) => row), alerts: now.map(({ alert }) => alert) });
+    await phone.until(() => phone.status().receiptStatus === 'Checking WavePay History slowly', 'it says so');
+    await phone.until(() => phone.row('5550000002')?.evidence, 'the second one');
+    assert.equal(readerStarts(phone), 1);
+    assert.deepEqual(phone.mistakes(), []);
+  });
+
+  test('a phone without WavePay in front is not read at all', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(0, 1) });
+    const phone = watch(t, 'AWAY', [paid], { app: { ...wavepayHome, front: false } });
+    await phone.until(() => phone.row('5550001111'), 'the alert');
+    await delay(1_000);
+    assert.equal(phone.status().receiptStatus, 'Open WavePay on this phone');
+    assert.deepEqual([readerStarts(phone), slowReads(phone), phone.presses()], [0, 0, []]);
+  });
+};
+
+describe('on a phone', { concurrency: true }, onPhones(true));
+describe('on a phone where the quick reader does not work', { concurrency: true }, onPhones(false));

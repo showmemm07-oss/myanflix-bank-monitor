@@ -28,6 +28,9 @@ const reading = [
   /^screencap -p$/,
   /^input tap (?:540 164|933 630|540 739)$/,
   /^input keyevent KEYCODE_BACK$/,
+  // The quick reader: copied to the phone's temporary folder, and started there.
+  /^.*\/app\/page-reader\.jar \/data\/local\/tmp\/myanflix-page-reader\.jar$/,
+  /^-T CLASSPATH=\/data\/local\/tmp\/myanflix-page-reader\.jar exec app_process \/system\/bin com\.myanflix\.bankmonitor\.PageReader$/,
 ];
 
 // A withdrawal that staff sent to Bank Monitor, and the taps that prepare it.
@@ -118,8 +121,9 @@ async function startServer(deposit) {
   return { seen, state, close: () => server.close(), baseUrl: `http://127.0.0.1:${server.address().port}/api` };
 }
 
-// Opens Bank Monitor with one pretend WavePay phone and a pretend server.
-async function openMonitor(t, state) {
+// Opens Bank Monitor with one pretend WavePay phone and a pretend server. When a
+// payment is `known`, it looks in History first instead of tapping the screen.
+async function openMonitor(t, state, known) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'myanflix-wavepay-'));
   const profile = path.join(temporary, 'profile');
   const phones = pretendPhones(temporary, [{ serial: PHONE, transport: 2, app: wavepayHome, ...state }]);
@@ -128,7 +132,14 @@ async function openMonitor(t, state) {
   fs.mkdirSync(profile);
   const ledger = new Ledger(profile);
   ledger.updateSettings({ baseUrl });
-  ledger.pairWaveAccount({ baseUrl, phoneSerial: PHONE, paymentAccountId: account.id, accountLabel: 'W1 · Test Shop' });
+  const paired = { baseUrl, phoneSerial: PHONE, paymentAccountId: account.id, accountLabel: 'W1 · Test Shop' };
+  ledger.pairWaveAccount(paired);
+  if (known) {
+    const fields = { txCode: known.row.txCode, amount: Number(known.row.amount), occurredAt: new Date().toISOString() };
+    const [id] = ledger.addReceipts({ ...paired, wallet: 'wavepay' }, [{ fields, evidence: 'a'.repeat(64) }]);
+    ledger.updateRows(new Map([[id, { status: 'matched', evidenceUploaded: true }]]));
+    ledger.setHistoryReadTo(paired, Date.now() - 60 * 60_000);
+  }
   let app;
   t.after(async () => {
     await app?.close();
@@ -155,7 +166,7 @@ async function openMonitor(t, state) {
   };
   const card = page.getByRole('list', { name: 'Phone connections' }).locator('li').filter({ hasText: PHONE });
   await card.getByText('Monitoring', { exact: true }).waitFor();
-  await card.getByText('Screen tapped', { exact: true }).waitFor();
+  if (!known) await card.getByText('Screen tapped', { exact: true }).waitFor();
   const pressed = () => phones.sentTo(PHONE).filter(command => command.startsWith('input '));
   const wavePins = () =>
     Object.values(JSON.parse(fs.readFileSync(path.join(profile, 'monitor.json'), 'utf8')).settings.wavePins);
@@ -183,7 +194,7 @@ describe('WavePay in Bank Monitor', { concurrency: true }, () => {
     const { row, alert } = wavepay.payment('5550001111', 500, { at: new Date(Date.now() - 2_000).toISOString() });
     phones.change(PHONE, { payments: [row], alerts: [alert] });
     await page.locator('#payment-rows').getByText('Needs receipt', { exact: true }).waitFor();
-    await card.getByText('Checking WavePay receipts', { exact: true }).waitFor();
+    await card.getByText('Checking WavePay History', { exact: true }).waitFor();
     await card.getByText('Receipt captured', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Sync now' }).click();
     await page.locator('#payment-rows').getByText('Matched', { exact: true }).waitFor();
@@ -233,19 +244,77 @@ describe('WavePay in Bank Monitor', { concurrency: true }, () => {
     phones.change(PHONE, { wave: wavepay.home });
     await page.locator('#app-warning').waitFor({ state: 'hidden' });
 
+    // A payment can have come in meanwhile, so it looks in History once.
     const commands = phones.sentTo(PHONE);
     assert.deepEqual(
       commands.filter(command => !reading.some(rule => rule.test(command))),
       [],
     );
-    assert.equal(
-      commands.filter(command => command.startsWith('input ')).length,
-      pressed + 1,
-      'One tap to stay awake.',
-    );
+    assert.deepEqual(commands.filter(command => command.startsWith('input ')).slice(pressed), [
+      'input tap 933 630',
+      'input keyevent KEYCODE_BACK',
+    ]);
     assert.deepEqual(phones.phone(PHONE).wave.mistakes, []);
     assert.deepEqual(errors, []);
   });
+
+  test(
+    'a payment without an alert reaches its deposit, and the card asks to clear the alerts',
+    { timeout: 75_000 },
+    async t => {
+      const minutesAgo = minutes => ({ at: new Date(Date.now() - minutes * 60_000).toISOString() });
+      const known = wavepay.payment('5550000001', 700, minutesAgo(90));
+      const { row } = wavepay.payment('5550001111', 500, minutesAgo(5));
+      const adverts = Array.from({ length: 39 }, (_, id) => ({
+        id,
+        title: 'New',
+        text: 'Offer',
+        channel: 'Insider',
+        time: 1,
+      }));
+      const { page, card, phones, server, errors, picture } = await openMonitor(
+        t,
+        { payments: [row, known.row], alerts: adverts },
+        known,
+      );
+      const warning = card.getByText('40 WavePay alerts on this phone · clear them, or Android hides new ones', {
+        exact: true,
+      });
+      await warning.waitFor();
+      assert.match(await warning.getAttribute('class'), /wallet-warning/);
+      const view = page.getByRole('button', { name: 'View payment 5550001111' });
+      await view.waitFor();
+      await card.getByText('Receipt captured', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Sync now' }).click();
+      await page.locator('#payment-rows tr').filter({ has: view }).getByText('Matched', { exact: true }).waitFor();
+      await picture('without-alert');
+
+      const { payments, pictures } = server.seen;
+      const { idempotencyKey, occurredAt, ...sent } = payments[0];
+      assert.equal(payments.length, 1);
+      assert.equal(Date.parse(occurredAt) % 60_000, 0, 'The bank time from WavePay’s own page.');
+      assert.deepEqual(sent, {
+        deviceSerial: PHONE,
+        paymentAccountId: account.id,
+        direction: 'received',
+        amount: 500,
+        currency: 'MMK',
+        txCode: '5550001111',
+        txCodeLast6: '001111',
+        counterparty: 'Test Customer',
+        detailStatus: 'ok',
+      });
+      assert.deepEqual(pictures.map(wavepay.pictureOf), ['5550001111']);
+      await view.click();
+      await page.locator('#payment-dialog').getByText('WavePay History', { exact: true }).waitFor();
+      await picture('without-alert-details');
+      assert.deepEqual(
+        phones.sentTo(PHONE).filter(command => !reading.some(rule => rule.test(command))),
+        [],
+      );
+      assert.deepEqual(errors, []);
+    },
+  );
 
   test('a WavePay withdrawal is prepared up to the PIN, and its receipt is saved', { timeout: 75_000 }, async t => {
     const { page, card, phones, server, errors, picture, pressed } = await openMonitor(t);

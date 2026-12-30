@@ -399,6 +399,25 @@ test('USB discovery returns separate phones and ignores network devices and emul
   ]);
 });
 
+test('on Windows, where adb does not name the cable, the same phones are found', () => {
+  const { parseUsbPhones } = require('../app/phone.cjs');
+  const output = [
+    '* daemon started successfully',
+    'List of devices attached',
+    'SAMSUNG-A              device product:a17 model:SM_A175F device:a17 transport_id:2',
+    'SAMSUNG-B              unauthorized transport_id:3',
+    'emulator-5554          device product:sdk model:Android_SDK transport_id:5',
+    '192.168.0.7:5555       device model:SM_A175F transport_id:6',
+    'adb-R5CX-aBcDeF._adb-tls-connect._tcp device model:SM_A175F transport_id:7',
+  ].join('\r\n');
+  const found = platform => parseUsbPhones(output, platform).map(device => [device.serial, device.state, device.model]);
+  assert.deepEqual(found('win32'), [
+    ['SAMSUNG-A', 'device', 'SM A175F'],
+    ['SAMSUNG-B', 'unauthorized', undefined],
+  ]);
+  assert.deepEqual(found('darwin'), [], 'A Mac names the cable, so there it has to be there.');
+});
+
 test('an existing desktop pairing migrates and adding a second keeps both accounts separate', t => {
   const original = openLedger(t);
   const legacy = structuredClone(original.state);

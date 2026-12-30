@@ -160,6 +160,11 @@ function walletStatus(device) {
   return device.listening ? 'Monitoring' : 'Checking';
 }
 
+function phoneWarning(device) {
+  if (device.state !== 'device' || !data.monitoring) return;
+  return device.listening === false ? device.label : device.warning;
+}
+
 function walletPanel(name, state, details) {
   const panel = element('div', undefined, 'wallet-panel');
   panel.dataset.wallet = name;
@@ -184,7 +189,7 @@ function renderDashboardPhones() {
   const phones = data.phones.toSorted((left, right) => left.serial.localeCompare(right.serial));
   const signature = JSON.stringify(phones.map(device => [
     device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
-    device.pairing && walletStatus(device), device.listening === false ? device.label : undefined,
+    device.pairing && walletStatus(device), phoneWarning(device),
     device.pairing?.paymentAccountId, device.pairing?.baseUrl, device.pinSaved, device.pinUpTo, device.pinFailed,
     device.receiptStatus, device.tap?.label, device.payoutStatus, device.payoutNeedsPerson, device.pairing?.notes,
   ]));
@@ -217,9 +222,8 @@ function renderDashboardPhones() {
 
     const details = element('div', undefined, 'dashboard-phone-details');
     if (pairing.accountLabel) details.append(element('span', pairing.accountLabel, 'secondary'));
-    if (device.state === 'device' && data.monitoring && device.listening === false && device.label) {
-      details.append(element('span', device.label, 'wallet-warning'));
-    }
+    const warning = phoneWarning(device);
+    if (warning) details.append(element('span', warning, 'wallet-warning'));
     const note = pairing.notes;
     if (note) details.append(element('span', note, 'secondary account-note-text'));
     if (device.pinFailed) {

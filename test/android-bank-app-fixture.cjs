@@ -4,6 +4,7 @@
 // was and was not sent. The replies copy Android 15's output.
 const fs = require('node:fs');
 const path = require('node:path');
+const { createInterface } = require('node:readline');
 const wavepay = require('./android-wavepay-fixture.cjs');
 
 const KBZPAY_PACKAGE = 'com.kbzbank.kpaycustomer';
@@ -47,17 +48,65 @@ function activities({ package: name, page, running = true }, asked) {
       state=${running ? 'RESUMED' : 'DESTROYED'} delayedResume=false finishing=false`;
 }
 
+// Whether the quick reader is open on this phone. It can also have been killed.
+function isRead({ readBy }) {
+  try {
+    return Boolean(readBy) && process.kill(readBy, 0);
+  } catch {
+    return false;
+  }
+}
+
+// The pretend page-reader.jar: a page for every line that asks for one, and
+// Android can print lines of its own in between. On Windows, lines can end in
+// another way. It can stop, or not answer any more, on one of WavePay's pages.
+// `closing` is a page that is just being closed when it starts.
+function readPages({ quickReader: { stopsOn, hangsOn, closing } = {}, wave, payments }, phoneNow, save) {
+  const end = () => {
+    save({ readBy: undefined });
+    process.exit();
+  };
+  save({ readBy: process.pid });
+  if (closing) {
+    save({ before: { ...wavepay.home, ...wave, page: closing, listed: payments }, pressedAt: Date.now() });
+  }
+  process.stdout.write('WARNING: linker: a line that is no page\nready\n');
+  createInterface({ input: process.stdin })
+    .on('line', line => {
+      const phone = phoneNow();
+      const { app = {}, wave = wavepay.home } = phone;
+      if (wave.page === stopsOn) end();
+      if (wave.page === hangsOn) return;
+      const inFront = app.package === WAVEPAY_PACKAGE && app.front && !phone.locked && !phone.asleep;
+      const page = inFront ? wavepay.movingPageXml(phone) : 'none';
+      if (inFront && wave.loading > 0) save({ wave: { ...wave, loading: wave.loading - 1 } });
+      process.stdout.write(`I/Reader: 7 pages\n${line.split(' ')[0]} ${page}\r\n`);
+    })
+    .on('close', end);
+}
+
 // What only WavePay answers: its alerts, its pages, and a finger on them.
 function waveReply(phone, command, save) {
   const { app = {}, alerts, wave = wavepay.home, locked, asleep } = phone;
   if (command === `dumpsys notification --noredact --package ${WAVEPAY_PACKAGE}`) return wavepay.alertList(alerts);
   if (app.package !== WAVEPAY_PACKAGE || !app.front || locked || asleep) return;
   if (command === 'uiautomator dump /dev/tty') {
+    // Android stops the second program that wants to read the screen.
+    if (isRead(phone)) return void save({ clashes: (phone.clashes ?? 0) + 1 });
+    // The real one waits until nothing has moved for a second.
+    if (phone.pressedAt) save({ pressedAt: 0 });
     if (wave.loading > 0) save({ wave: { ...wave, loading: wave.loading - 1 } });
     return `${wavepay.pageXml(wave)}UI hierchary dumped to: /dev/tty`;
   }
-  if (command === 'screencap -p') return wavepay.screenPicture(phone);
-  if (/^input (?:tap|swipe|text|keyevent KEYCODE_BACK)\b/.test(command)) return save(wavepay.press(phone, command));
+  if (command === 'screencap -p') {
+    // A page that loads again while its picture is taken.
+    const { reloadsOnPicture } = phone;
+    if (reloadsOnPicture) save({ reloadsOnPicture: reloadsOnPicture - 1, wave: { ...wave, loading: 1 } });
+    return wavepay.screenPicture(phone);
+  }
+  if (/^input (?:tap|swipe|text|keyevent KEYCODE_BACK)\b/.test(command)) {
+    return save({ ...wavepay.press(phone, command), before: wave, pressedAt: Date.now() });
+  }
 }
 
 function reply(phone, command, save) {
@@ -91,7 +140,7 @@ function reply(phone, command, save) {
 
 // What the pretend `adb` program does when Bank Monitor runs it.
 function run(directory) {
-  const [option, id, , ...words] = process.argv.slice(2);
+  const [option, id, kind, ...words] = process.argv.slice(2);
   const phones = readPhones(directory);
   if (option === 'devices') {
     const lines = phones.map(phone => `${phone.serial} device usb:1X model:Galaxy_A transport_id:${phone.transport}`);
@@ -105,6 +154,10 @@ function run(directory) {
     savePhone(directory, { ...readPhone(directory, phone.serial), ...changes });
     return 'Status: ok';
   };
+  if (kind === 'push' && phone) return;
+  if (command.endsWith('.PageReader') && phone && phone.quickReader !== false) {
+    return readPages(phone, () => readPhone(directory, phone.serial), save);
+  }
   const answer = phone && reply(phone, command, save);
   if (answer === undefined) process.exitCode = 1;
   else process.stdout.write(Buffer.isBuffer(answer) ? answer : `${answer}\n`);

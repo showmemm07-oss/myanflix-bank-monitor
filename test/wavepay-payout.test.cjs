@@ -32,10 +32,14 @@ describe('a WavePay payout', { concurrency: true }, () => {
   after(() => {
     if (before === undefined) delete process.env.BANK_MONITOR_ADB;
     else process.env.BANK_MONITOR_ADB = before;
+    const quick = serials.filter(serial => phones.sentTo(serial).some(command => command.endsWith('.PageReader')));
     fs.rmSync(folder, { recursive: true, force: true });
+    assert.deepEqual(quick, [], 'Payouts keep to Android’s own reader, which waits longer.');
   });
+  const serials = [];
 
   function phoneOf(serial, state) {
+    serials.push(serial);
     phones.add({ serial, transport: 1, app: wavepayHome, ...state });
     const phone = {
       permissions: 0,

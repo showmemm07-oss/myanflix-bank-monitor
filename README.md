@@ -30,7 +30,13 @@ The local launcher reads the Bank Monitor token from the adjacent backend's `.en
 ## WavePay phones
 
 - Keep WavePay in **English**, signed in and on its **Home** page, with its notifications on. Bank Monitor knows WavePay's own words in English only.
-- A **Money Received** alert gives the amount, the sender's number and the full Transaction ID. Bank Monitor then opens **History**, opens that payment, checks that its page shows the same ID and amount, saves a picture and returns to Home. This takes about 15 seconds.
+- A **Money Received** alert gives the amount, the sender's number and the full Transaction ID. Bank Monitor then opens **History**, opens that payment, checks that its page shows the same ID and amount, saves a picture and returns to Home. This takes a few seconds.
+- To be that fast, Bank Monitor reads these pages with a small program of its own, `app/page-reader.jar`. It copies the program to the phone’s temporary folder and runs it only while it reads payments. The program is not installed. It gives the text on the screen to Bank Monitor over the USB cable, and does nothing else. It runs on the phone, so it is the same with a Mac and with a Windows computer.
+- When the program does not work on a phone, Bank Monitor uses Android’s own reader for two minutes and then tries again. Everything stays the same, but a payment takes about 15 seconds. The phone’s card then says **Checking WavePay History slowly**. Withdrawals always use Android’s own reader.
+- Android keeps at most 50 alerts of one app, adverts included, and drops the ones after that. So Bank Monitor also reads **History** by itself: when the phone connects, with every payment, and every ten minutes. A payment that never had an alert is read there too. Its details then show **WavePay History** as their source.
+- From 40 alerts on, the phone’s card asks in orange to clear them on the phone. This is safe: Bank Monitor keeps its own list. The card also says when the last payment came without an alert. Until that is solved, Bank Monitor reads History every two minutes.
+- When many payments come in together, they are read one by one, the newest first. A payment that waits longer than three minutes is sent without its picture, and the picture follows.
+- History is read back to where it was read before, and at most for one day. What came in before the account was paired here for the first time is not sent to MyanFlix.
 - To read payments it presses History, a received payment, Back and an empty spot on Home, and nothing else. On any other page, for example while someone sends money, it waits and says so on the phone's card.
 - When a payment's page cannot be opened within a minute, for example because the phone is locked, the payment is sent with what the alert says. MyanFlix then shows it for review, and the picture follows once the phone is ready.
 - When the page shows another amount or a status other than SUCCESS, the payment is not sent. It waits under **Needs attention** for a person.
@@ -59,6 +65,8 @@ The local launcher reads the Bank Monitor token from the adjacent backend's `.en
 - A complete alert needs the full Txn ID, amount, and bank receipt time. It is sent automatically to MyanFlix, which checks the last six against pending deposits on the paired account. If a receipt is incomplete, use **Needs attention → Complete receipt**. Open the relevant receipt on the phone and use **Read receipt**, or enter its values.
 - With **Paste receipts**, choose the receiving account, then paste one or more incoming receipts separated by a blank line. Use one Txn ID per receipt and the format `YYYY-MM-DD HH:MM:SS` for Yangon bank time.
 - The **Bank Match** column in MyanFlix admin shows the latest match. Bank Monitor refreshes stored payments automatically, including deposits submitted after the transfer. Sender details found on a matching receipt prefill **User Deposit Account** when an admin edits it following approval.
-- Android can hide notification contents or remove an alert before the desktop reads it. Check KPay transaction history for those payments and alerts that arrived while the USB cable was disconnected.
+- Android can hide notification contents or remove an alert before the desktop reads it. For KBZPay, check the transaction history for those payments and for payments that arrived while the USB cable was disconnected. For WavePay, Bank Monitor does that by itself.
+
+The source of `app/page-reader.jar` is `tools/page-reader/PageReader.java`. After a change there, run `npm run build:reader` with `JAVA_HOME` and `ANDROID_HOME` set.
 
 Run `npm test` for notification parsing, queue, tap and bank app checks, and `npm run test:ui` for the Electron flows with simulated USB phones and a test API.

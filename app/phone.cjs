@@ -56,11 +56,18 @@ async function adb(args, options) {
   return stdout;
 }
 
-function parseUsbPhones(output) {
+// On Windows, adb does not say which phones are on a cable. There, everything
+// counts that is not a test phone in a computer or a phone on Wi-Fi.
+function onCable(serial, details, platform) {
+  if (details.some(field => field.startsWith('usb:'))) return true;
+  return platform === 'win32' && !/^emulator-\d+$|\._tcp\b/.test(serial);
+}
+
+function parseUsbPhones(output, platform = process.platform) {
   const devices = new Map();
   for (const line of output.split(/\r?\n/)) {
     const [serial, state, ...details] = line.trim().split(/\s+/);
-    if (!/^[a-z0-9_.-]{1,64}$/i.test(serial) || !details.some(field => field.startsWith('usb:'))) continue;
+    if (!/^[a-z0-9_.-]{1,64}$/i.test(serial) || !onCable(serial, details, platform)) continue;
     const transportId = details.find(field => /^transport_id:\d+$/.test(field))?.split(':')[1];
     if (!transportId) continue;
     const model = details
@@ -1344,6 +1351,7 @@ async function capturePendingReceipt(serial, batch, shouldCapture, canNavigate, 
 
 module.exports = {
   adb,
+  program,
   unlockedFocus,
   screenAwake,
   screenshot,
