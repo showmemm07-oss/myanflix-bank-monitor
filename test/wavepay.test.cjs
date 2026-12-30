@@ -89,9 +89,26 @@ test('a note from the sender cannot change what is read', () => {
     txCode: '5550001111',
     status: 'REVERSED',
     amount: 500,
+    sentAmount: undefined,
+    receiver: undefined,
     occurredAt: '2026-12-29T03:05:00.000Z',
     counterparty: 'Test Customer',
   });
+});
+
+test('money that was sent is never read as money received', () => {
+  const { row } = wavepay.payment('5550001111', 1500, { kind: 'Send Money', sign: '-', note: 'payment' });
+  assert.deepEqual(pageFor({ page: 'details', listed: [row], opened: 0 }).payment, {
+    txCode: '5550001111',
+    status: 'SUCCESS',
+    amount: undefined,
+    sentAmount: '1,500.00',
+    receiver: 'Test Customer (****1234)',
+    occurredAt: '2026-12-29T03:05:00.000Z',
+    counterparty: undefined,
+  });
+  const { rows, sent } = pageFor({ page: 'history', listed: [row] });
+  assert.deepEqual([rows.length, sent.length, sent[0].amount, sent[0].digits], [0, 1, 1500, '1234']);
 });
 
 test('History offers received payments that can be pressed safely', () => {
@@ -170,6 +187,7 @@ describe('on a phone', { concurrency: true }, () => {
       withPhone: (_serial, work) => (queue = queue.then(work, work)),
       connectedDevice: () => (watched.connected ? device : undefined),
       isMonitoring: () => watched.monitoring,
+      payoutOwnsScreen: () => Boolean(watched.payout),
       pictureShows: () => !phone.blankPictures,
       sync: () => options.sync?.(ledger),
       now: () => Date.now() + watched.later,
@@ -408,6 +426,17 @@ describe('on a phone', { concurrency: true }, () => {
     phone.later = MINUTE + 1_000;
     await phone.until(() => phone.row('5550000002').status === 'queued', 'the next one is sent');
     assert.equal(phone.row('5550000001').status, 'needs-receipt');
+  });
+
+  test('a payout keeps the screen for itself, and payments are read after it', async t => {
+    const paid = wavepay.payment('5550001111', 500, { at: minutesAgo(1) });
+    const phone = watch(t, 'PAYOUT', [paid]);
+    phone.payout = true;
+    await phone.until(() => phone.row('5550001111')?.status === 'needs-receipt', 'the alert is read');
+    await delay(1_000);
+    assert.deepEqual([phone.presses(), phone.taps()], [[], 0]);
+    phone.payout = false;
+    await phone.until(() => phone.row('5550001111').evidence, 'picture');
   });
 
   test('the screen is kept on with a tap on an empty spot', async t => {

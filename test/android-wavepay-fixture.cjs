@@ -16,12 +16,42 @@ const TILES = {
   History: [802, 485, 1063, 775],
 };
 const home = { page: 'home', scroll: 0, listed: [], mistakes: [] };
+// Send Money. The keyboard of the phone pushes "Continue" up.
+const NUMBER_FIELD = [73, 426, 1007, 494];
+const AMOUNT_FIELD = [73, 859, 1007, 969];
+const NOTE_BOX = [0, 1177, 1080, 1951];
+const CONTINUE = [45, 2033, 1035, 2160];
+const CONTINUE_ABOVE_KEYBOARD = [45, 1160, 1035, 1287];
+const NOTE_SCROLL = 756;
+const ACCOUNT = [45, 1200, 540, 1391];
+const AGENT = [540, 1200, 1035, 1391];
+const DELETE_KEY = [797, 1320, 1043, 1498];
+const DONE_KEY = [797, 1515, 1043, 2083];
+const DIGIT_KEYS = Object.fromEntries(
+  [...'1234567890'].map((digit, index) => {
+    const [left, top] = [3 + 263 * (digit === '0' ? 1 : index % 3), 1314 + 195 * Math.floor(index / 3)];
+    return [digit, [left, top, left + 257, top + 189]];
+  }),
+);
+// The page that asks for the PIN lies over the page before it, and Android then
+// tells nothing about that one.
+const PIN_KEYS = Object.fromEntries(
+  [...'1234567890'].map((digit, index) => {
+    const [left, top] = [11 + 353 * (digit === '0' ? 1 : index % 3), 1175 + 246 * Math.floor(index / 3)];
+    return [digit, [left, top, left + 353, top + 246]];
+  }),
+);
+const GO_HOME = [197, 2032, 1035, 2159];
+// Who has a WavePay account, unless a test says something else.
+const people = { '09770001234': { name: 'Test Customer', status: 'active' } };
 
+const money = value => Number(value).toLocaleString('en-US', { minimumFractionDigits: 2 });
 const escape = text => String(text).replace(/[&<>"'\n]/g, character => `&#${character.charCodeAt(0)};`);
 
 function node(type, [left, top, right, bottom], options = {}, ...children) {
-  const { id, text = '', label = '', clickable = false, password = false, app = PACKAGE } = options;
-  return `<node index="0" text="${escape(text)}" resource-id="${id ? `${app}:id/${id}` : ''}" class="android.${type}" package="${app}" content-desc="${escape(label)}" checkable="false" checked="false" clickable="${clickable}" enabled="true" focusable="${clickable}" focused="false" scrollable="false" long-clickable="false" password="${password}" selected="false" bounds="[${left},${top}][${right},${bottom}]">${children.join('')}</node>`;
+  const { id, text = '', label = '', hint = '', enabled = true } = options;
+  const { clickable = false, password = false, app = PACKAGE } = options;
+  return `<node index="0" text="${escape(text)}" resource-id="${id ? `${app}:id/${id}` : ''}" class="android.${type}" package="${app}" content-desc="${escape(label)}" hint="${escape(hint)}" checkable="false" checked="false" clickable="${clickable}" enabled="${enabled}" focusable="${clickable}" focused="false" scrollable="false" long-clickable="false" password="${password}" selected="false" bounds="[${left},${top}][${right},${bottom}]">${children.join('')}</node>`;
 }
 
 function homePage() {
@@ -117,6 +147,7 @@ function detailsPage({ listed, opened }) {
     note,
   } = payment;
   const line = (top, label, options) => node('view.View', [45, top, 1035, top + 104], { label, ...options });
+  const minus = sign === '-' ? '-' : '';
   return flutterPage(
     node('view.View', [450, 137, 630, 221], { label: 'Details' }),
     node('widget.Button', [923, 100, 1080, 258], { clickable: true }),
@@ -125,15 +156,164 @@ function detailsPage({ listed, opened }) {
     line(747, `${sign === '+' ? 'Sender' : 'Receiver'}\n${name} (****${digits})`),
     line(851, `Transaction ID\n${txCode}`, { clickable: true }),
     line(963, `Date & Time\n${date} • ${time.padStart(8, '0')}`),
-    line(1068, `Amount\n${amount} Ks`),
+    line(1068, `Amount\n${minus}${amount} Ks`),
     line(1172, 'Fees\n0.00 Ks'),
-    line(1276, `Total\n${amount} Ks`),
+    line(1276, `Total\n${minus}${amount} Ks`),
     ...(note ? [line(1380, `Note\n${note}`)] : []),
+  );
+}
+
+// What Send Money shows after the number: whose account it is.
+const recipientLines = ({ number, person }) => [
+  node('view.View', [253, 522, 588, 581], { label: `${person.name}, title\n${person.name}` }),
+  node('view.View', [253, 592, 485, 648], { label: `${number.slice(1)}, subtitle\n${number.slice(1)}` }),
+  node('widget.ImageView', [588, 522, 784, 578], { label: `${person.status}, acc_status\n${person.status}` }),
+];
+
+const sendMoneyPage = ({ send }, enabled, ...children) =>
+  node(
+    'view.View',
+    SCREEN,
+    { clickable: true },
+    node('view.View', [769, 120, 915, 187], { label: 'balance_text' }),
+    node('view.View', [101, 128, 225, 179], { label: 'Balance' }),
+    node('view.View', [915, 131, 956, 165], { label: ' ks' }),
+    node('view.View', [0, 218, 158, 376], { label: 'back_btn', clickable: true }),
+    node('view.View', [158, 259, 478, 335], { label: 'Send Money' }),
+    node('view.View', [968, 120, 1035, 187], { label: 'balance_visible', clickable: true }),
+    ...children,
+    node('widget.Button', continueButton(send), { label: 'continue_btn', enabled }),
+  );
+
+const continueButton = ({ focus }) => (focus ? CONTINUE_ABOVE_KEYBOARD : CONTINUE);
+
+const waveKeys = () => [
+  ...Object.entries(DIGIT_KEYS).map(([digit, bounds]) =>
+    node('view.View', bounds, { label: `${digit}, MerchantKeyItem${digit}\n${digit}` }),
+  ),
+  ...[DELETE_KEY, DONE_KEY].map(bounds => node('view.View', bounds, { label: 'key_pad_item' })),
+];
+
+function numberPage(wave) {
+  const { number, shown = number, keys, problem } = wave.send;
+  return sendMoneyPage(
+    wave,
+    /^09\d{7,9}$/.test(number),
+    node('widget.EditText', NUMBER_FIELD, { text: shown, hint: 'msisdn_input', clickable: true }),
+    node('view.View', [45, 567, 358, 663], { label: 'contact_btn' }),
+    node('view.View', [381, 567, 677, 663], { label: 'scan_btn' }),
+    ...(problem ? [node('view.View', [73, 505, 1007, 540], { label: problem })] : []),
+    node('widget.Button', [45, 814, 1035, 1003], { label: 'recent_list_item_0' }),
+    ...(keys ? waveKeys() : []),
+  );
+}
+
+const canContinue = ({ amount, note, balance }) => Number(amount) > 0 && Number(amount) <= balance && note !== '';
+
+function formPage(wave) {
+  const { amount, note, focus, keys, balance } = wave.send;
+  const up = focus === 'note' ? NOTE_SCROLL : 0;
+  const moved = ([left, top, right, bottom]) => [left, top - up, right, bottom - up];
+  const noteLabel = `${note && `${note}, `}note_input\n${note.length}/140`;
+  return sendMoneyPage(
+    wave,
+    canContinue(wave.send),
+    node('widget.Button', up ? [0, 398, 1080, 421] : [0, 398, 1080, 1177], { label: 'To\nnext_btn\nAmount' }),
+    ...(up
+      ? []
+      : [
+          ...recipientLines(wave.send),
+          node('widget.EditText', AMOUNT_FIELD, { text: amount, hint: 'amount_input', clickable: true }),
+          ...(Number(amount) > balance
+            ? [node('view.View', [73, 975, 500, 1015], { label: 'Insufficient balance' })]
+            : []),
+        ]),
+    node('widget.ImageView', moved(NOTE_BOX), { label: noteLabel }),
+    node('widget.Button', moved(ACCOUNT), { label: 'account' }),
+    node('widget.Button', moved(AGENT), { label: 'agent' }),
+    ...(keys ? waveKeys() : []),
+  );
+}
+
+function checkPage(wave) {
+  const { amount, note, type, fee } = wave.send;
+  return sendMoneyPage(
+    wave,
+    true,
+    node('view.View', [45, 398, 1035, 702], { label: 'To' }),
+    ...recipientLines(wave.send),
+    node('view.View', [45, 747, 1035, 843], { label: `Amount\n${money(amount)}\n ks` }),
+    node('view.View', [45, 888, 1035, 961], { label: `Fees\n${money(fee)}\n ks` }),
+    node('widget.ImageView', [45, 1006, 1035, 1065], { label: `Type\n${type}` }),
+    node('view.View', [45, 1065, 1035, 1169], { label: `Note\n${note}` }),
+    node('widget.Button', [45, 1862, 1035, 1988], { label: 'edit_btn' }),
+  );
+}
+
+const pinPage = () =>
+  node(
+    'widget.FrameLayout',
+    SCREEN,
+    { id: 'container' },
+    node('view.View', [0, 100, 1080, 2205], { id: 'touch_outside', clickable: true }),
+    node('widget.TextView', [401, 582, 678, 668], { id: 'tvEnterPIN', text: 'Enter PIN' }),
+    ...[1, 2, 3, 4].map(box =>
+      node('widget.FrameLayout', [83 + 152 * box, 737, 235 + 152 * box, 872], { id: `text_pin_digit_${box}` }),
+    ),
+    node('widget.TextView', [200, 900, 880, 960], { id: 'tvEnterPINDes', text: 'Please enter your PIN to proceed.' }),
+    node('widget.TextView', [285, 992, 795, 1093], { id: 'txtForgotPIN', text: 'FORGOT YOUR PIN?', clickable: true }),
+    ...Object.entries(PIN_KEYS).map(([digit, bounds]) =>
+      node('widget.TextView', bounds, { id: `tvDialPad${digit}`, text: digit, clickable: true }),
+    ),
+    node('widget.ImageButton', [717, 1913, 1070, 2159], { id: 'btnDelete', clickable: true }),
+  );
+
+// The page after the PIN. It has everything twice: the second time for the
+// picture that people can share.
+function successPage({ send, sent }) {
+  const { number, amount, note, type, fee, person } = send;
+  const time = options => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Yangon', ...options }).format(sent.time);
+  const date = time({ day: 'numeric', month: 'long', year: 'numeric' });
+  const clock = time({ hour: '2-digit', minute: '2-digit', hour12: true }).toUpperCase();
+  const lines = [
+    `Type\n${type}`,
+    `Fees\n${money(fee)} Ks`,
+    `Amount\n${money(amount)} Ks`,
+    `Transaction ID\n${sent.txCode}`,
+    `Date & Time\n${date} • ${clock}`,
+    `Note\n${note}`,
+  ];
+  const copy = up => [
+    node('widget.ImageView', [45, 145 - up, 1035, 761 - up], { label: `Successful\n${money(amount)}\nKs\nTo` }),
+    node('view.View', [253, 860 - up, 588, 919 - up], { label: `${person.name}, title\n${person.name}` }),
+    node('view.View', [253, 930 - up, 509, 986 - up], { label: `${number}, subtitle\n${number}` }),
+    node('widget.ImageView', [588, 860 - up, 784, 916 - up], {
+      label: `${person.status}, acc_status\n${person.status}`,
+    }),
+    ...lines.map((label, index) =>
+      node('view.View', [45, 1079 + 99 * index - up, 1035, 1138 + 99 * index - up], { label }),
+    ),
+  ];
+  return node(
+    'view.View',
+    SCREEN,
+    { clickable: true },
+    node('view.View', SCREEN, { label: 'true, transaction_success' }, ...copy(0)),
+    node('view.View', SCREEN, {}, ...copy(50)),
+    node('view.View', [45, 2031, 174, 2160], { label: 'share_btn', clickable: true }),
+    node('view.View', GO_HOME, { label: 'success, go_home_btn' }),
   );
 }
 
 const PAGES = {
   home: homePage,
+  number: numberPage,
+  form: formPage,
+  check: checkPage,
+  pin: pinPage,
+  success: successPage,
+  // Nobody has seen how WavePay shows that it did not send the money.
+  failed: () => flutterPage(node('view.View', SCREEN, { label: 'false, transaction_success' })),
   history: historyPage,
   details: detailsPage,
   loading: () => flutterPage(),
@@ -154,21 +334,80 @@ const PAGES = {
 };
 
 function pageXml(wave) {
-  const page = wave.loading > 0 ? 'loading' : wave.page;
+  const page = wave.loading > 0 ? (wave.busyOn ?? 'loading') : wave.page;
   return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${node('widget.FrameLayout', SCREEN, {}, PAGES[page](wave))}</hierarchy>`;
 }
 
-// A pretend finger. Anything it presses that Bank Monitor must leave alone is
-// written down as a mistake.
+// A finger on Send Money, or nothing when it hits something that Bank Monitor
+// must not press.
+function pressSendMoney(phone, wave, inside) {
+  const { page, send } = wave;
+  const change = changes => ({ ...wave, send: { ...send, ...changes } });
+  const open = (next, changes) => ({
+    ...change({ focus: undefined, ...changes }),
+    page: next,
+    loading: phone.slowPages,
+  });
+  const field = { number: 'number', form: 'amount' }[page];
+  if (send.keys) {
+    // The keys lie over the page, also over "Continue".
+    const digit = Object.keys(DIGIT_KEYS).find(key => inside(DIGIT_KEYS[key]));
+    if (digit) return change({ [field]: send[field] + digit });
+    return inside(DONE_KEY) ? change({ keys: false }) : undefined;
+  }
+  if (page === 'number') {
+    if (inside(NUMBER_FIELD)) return change(phone.waveKeysForNumber ? { keys: true } : { focus: 'number' });
+    if (!inside(continueButton(send)) || !/^09\d{7,9}$/.test(send.number)) return;
+    const person = (phone.people ?? people)[send.number];
+    return person ? open('form', { person, keys: true }) : change({ problem: 'This number has no WavePay account.' });
+  }
+  if (page === 'check') return inside(CONTINUE) ? open(phone.afterCheck ?? 'pin', { pin: '' }) : undefined;
+  if (inside(continueButton(send))) return canContinue(send) ? open('check') : undefined;
+  if (!send.focus && inside([45, 1416, 1035, 1790])) return change({ focus: 'note' });
+}
+
+// The right PIN was typed. WavePay sends the money and then shows that.
+function typePin(phone, txCode, at, other) {
+  const { number, amount, note, person } = phone.wave.send;
+  const sent = { sender: number, name: person.name, at, kind: 'Send Money', sign: '-', note, ...other };
+  return {
+    wave: { ...phone.wave, page: 'success', sent: { txCode, time: Date.parse(at) } },
+    payments: [payment(txCode, Number(amount), sent).row, ...(phone.payments ?? [])],
+  };
+}
+
+// What a pretend finger changes on the phone. There is no button after the PIN:
+// the fourth digit sends it. `pin` is the right one and `sendsAs` the
+// Transaction ID of the next payment.
 function press(phone, command) {
+  const wave = touch(phone, command);
+  const { page, send } = wave;
+  if (page !== 'pin' || send.pin.length < 4) return { wave };
+  if (send.pin !== phone.pin) {
+    return { wave: { ...wave, send: { ...send, pin: '', wrongPins: (send.wrongPins ?? 0) + 1 } } };
+  }
+  if (phone.afterPin) return { wave: { ...wave, page: phone.afterPin } };
+  const paid = typePin({ ...phone, wave }, phone.sendsAs, new Date().toISOString());
+  return { ...paid, wave: { ...paid.wave, loading: phone.slowPages, busyOn: 'pin' } };
+}
+
+// Anything it presses that Bank Monitor must leave alone is written down as a
+// mistake.
+function touch(phone, command) {
   const wave = phone.wave ?? home;
-  const { page } = wave;
+  const { page, send } = wave;
   const mistake = () => ({ ...wave, mistakes: [...wave.mistakes, `${command} on ${page}`] });
   if (command === 'input keyevent KEYCODE_BACK') {
-    const next = { details: 'history', history: 'home' }[page];
+    if (send?.focus && ['number', 'form'].includes(page)) return { ...wave, send: { ...send, focus: undefined } };
+    const next = { details: 'history', history: 'home', number: 'home', form: 'number', check: 'form' }[page];
     return next ? { ...wave, page: next } : mistake();
   }
   const [, action, ...numbers] = command.split(' ');
+  if (action === 'text') {
+    if (!['number', 'form'].includes(page) || !send.focus) return mistake();
+    const typed = numbers.join(' ').replaceAll('%s', ' ');
+    return { ...wave, send: { ...send, [send.focus]: send[send.focus] + typed } };
+  }
   const [x, y, , endY] = numbers.map(Number);
   if (action === 'swipe') {
     if (page !== 'history') return mistake();
@@ -183,9 +422,19 @@ function press(phone, command) {
     if (inside(TILES.History)) {
       return { ...wave, page: 'history', scroll: 0, listed: phone.payments ?? [], loading: phone.slowPages };
     }
+    if (inside(TILES['Send Money'])) {
+      const empty = { number: '', amount: '', note: '', type: 'Account', fee: 0, balance: 1_000_000 };
+      return { ...wave, page: 'number', send: { ...empty, ...phone.sendMoney }, loading: phone.slowPages };
+    }
     // The empty strip between the logo and "My QR" is the only place to touch.
     return inside([326, 100, 787, 221]) ? wave : mistake();
   }
+  if (['number', 'form', 'check'].includes(page)) return pressSendMoney(phone, wave, inside) ?? mistake();
+  if (page === 'pin') {
+    const digit = Object.keys(PIN_KEYS).find(key => inside(PIN_KEYS[key]));
+    return digit ? { ...wave, send: { ...send, pin: send.pin + digit } } : mistake();
+  }
+  if (page === 'success') return inside(GO_HOME) ? { ...wave, page: 'home' } : mistake();
   const touched = page === 'history' ? historyLines(wave).lines.filter(({ bounds }) => inside(bounds)) : [];
   if (!touched.length || touched.some(({ isDate }) => isDate)) return mistake();
   return { ...wave, page: 'details', opened: touched[0].index, loading: phone.slowPages };
@@ -207,7 +456,8 @@ function screenPicture({ wave = home, blankPictures }) {
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
   const line = () => Buffer.concat([Buffer.alloc(1), blankPictures ? Buffer.alloc(width * 3) : randomBytes(width * 3)]);
-  const shown = wave.page === 'details' ? wave.listed[wave.opened].txCode : wave.page;
+  const payments = { details: wave.listed?.[wave.opened], success: wave.sent };
+  const shown = payments[wave.page]?.txCode ?? wave.page;
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
     chunk('IHDR', header),
@@ -298,4 +548,4 @@ function payment(
   };
 }
 
-module.exports = { PACKAGE, alertList, home, node, pageXml, payment, pictureOf, press, screenPicture };
+module.exports = { PACKAGE, alertList, home, node, pageXml, payment, pictureOf, press, screenPicture, typePin };

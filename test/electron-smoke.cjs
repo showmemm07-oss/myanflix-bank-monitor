@@ -437,6 +437,11 @@ if (args[0] === 'devices' && args[1] === '-l') {
     assert.equal(await backup.getByText(reason, { exact: true }).count(), 0);
     assert.deepEqual(payoutReports, [{ reason }]);
     assert.equal(dispatchRequests, 0);
+    await page.getByRole('button', { name: 'Withdrawals', exact: true }).click();
+    const withdrawal = page.locator('#withdrawal-rows tr');
+    await withdrawal.getByText('Not sent', { exact: true }).waitFor();
+    assert.equal(await withdrawal.getByText(reason, { exact: true }).count(), 1);
+    assert.match(await withdrawal.innerText(), /Test receiving account.*50 MMK/s);
     assert.deepEqual(errors, []);
   } finally {
     await app.close();

@@ -7,6 +7,7 @@ const { test } = require('node:test');
 const { _electron } = require('playwright');
 const { Ledger } = require('../app/ledger.cjs');
 const { kbzpayApp, kbzpayHome, pretendPhones, wavepayApp } = require('./android-bank-app-fixture.cjs');
+const pretendKeychain = require('./pretend-keychain.cjs');
 
 const KBZ_PHONE = 'TEST-KBZ-PHONE';
 const WAVE_PHONE = 'TEST-WAVE-PHONE';
@@ -68,6 +69,7 @@ async function startMonitor(t, phones, prepare) {
   });
   const page = await app.firstWindow();
   page.setDefaultTimeout(12_000);
+  await pretendKeychain(app);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const cards = page.getByRole('list', { name: 'Phone connections' }).locator('li');
@@ -75,6 +77,7 @@ async function startMonitor(t, phones, prepare) {
     page,
     errors,
     phones: pretend,
+    settings: () => JSON.parse(fs.readFileSync(path.join(profile, 'monitor.json'), 'utf8')).settings,
     card: serial => cards.filter({ hasText: serial }),
     openAll: page.getByRole('banner').getByRole('button', { name: 'Open all bank apps' }),
     warning: page.locator('#app-warning'),
@@ -87,7 +90,7 @@ async function startMonitor(t, phones, prepare) {
 }
 
 test('one button opens every bank app and closed ones are named', { timeout: 75_000 }, async t => {
-  const { page, errors, phones, card, openAll, warning, toast, picture } = await startMonitor(t, [
+  const { page, errors, phones, settings, card, openAll, warning, toast, picture } = await startMonitor(t, [
     { serial: KBZ_PHONE, transport: 1, app: kbzpayHome },
     { serial: WAVE_PHONE, transport: 2, app: wavepayApp },
   ]);
@@ -123,8 +126,44 @@ test('one button opens every bank app and closed ones are named', { timeout: 75_
 
   await card(KBZ_PHONE).getByText('Monitoring', { exact: true }).waitFor();
   await card(WAVE_PHONE).getByText('Not open', { exact: true }).waitFor();
-  assert.equal(await card(KBZ_PHONE).getByRole('button', { name: /PIN/ }).count(), 1);
-  assert.equal(await card(WAVE_PHONE).getByRole('button', { name: /PIN/ }).count(), 0);
+
+  // Each bank app has a PIN of its own. Only WavePay's has an amount.
+  const pinForm = page.locator('#account-pin-form');
+  const openPin = async (serial, button) => {
+    await card(serial).getByRole('button', { name: button }).click();
+    assert.equal(await pinForm.getByLabel(/^Highest amount/).isVisible(), serial === WAVE_PHONE);
+    await page.locator('#cancel-account-pin').waitFor();
+  };
+  const pinIsNow = async (serial, text) => {
+    await card(serial).getByText(text, { exact: true }).waitFor();
+    await page.locator('#settings-dialog [data-close]').first().click();
+  };
+  await openPin(KBZ_PHONE, 'PIN not saved · Add');
+  await pinForm.getByLabel('KBZPay PIN').fill('246810');
+  await pinForm.getByRole('button', { name: 'Save PIN' }).click();
+  await pinIsNow(KBZ_PHONE, 'PIN saved · Manage');
+  assert.equal(await card(WAVE_PHONE).getByText('PIN not saved · Add', { exact: true }).count(), 1);
+  const kbzpayPins = settings().accountPins;
+  assert.equal(Object.keys(kbzpayPins).length, 1);
+
+  await openPin(WAVE_PHONE, 'PIN not saved · Add');
+  await pinForm.getByLabel('WavePay PIN').fill('258');
+  await pinForm.getByRole('button', { name: 'Save PIN' }).click();
+  assert.equal(await pinForm.isVisible(), true, 'WavePay has four digits.');
+  await pinForm.getByLabel('WavePay PIN').fill('2580');
+  await pinForm.getByLabel(/^Highest amount/).fill('20000');
+  await pinForm.getByRole('button', { name: 'Save PIN' }).click();
+  await pinIsNow(WAVE_PHONE, 'PIN saved · pays up to 20,000 Ks · Manage');
+  assert.deepEqual(settings().accountPins, kbzpayPins, 'WavePay’s PIN is kept apart.');
+  assert.deepEqual(
+    Object.values(settings().wavePins).map(({ upTo }) => upTo),
+    [20_000],
+  );
+
+  await openPin(KBZ_PHONE, 'PIN saved · Manage');
+  await pinForm.getByRole('button', { name: 'Remove saved PIN' }).click();
+  await pinIsNow(KBZ_PHONE, 'PIN not saved · Add');
+  assert.deepEqual([settings().accountPins, Object.keys(settings().wavePins).length], [{}, 1]);
   assert.equal(await page.locator('#tap-status').textContent(), 'Automatic on 2 phones');
   await warning.getByText('This phone’s bank account is not open yet').waitFor();
   assert.deepEqual(await warning.locator('li').allTextContents(), [`Galaxy A · ${WAVE_PHONE} · WavePay is not open.`]);

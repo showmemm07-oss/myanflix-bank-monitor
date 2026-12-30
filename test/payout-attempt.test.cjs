@@ -139,7 +139,7 @@ test('unrecognized grant response and repeated authorize calls never forward ano
   const pending = await prepareOrRecoverPayout(f);
   assert.equal(pending.dispatchAcknowledged, undefined);
   assert.equal(f.runs.sends, 0);
-  f.ledger.setPayout(serial, undefined);
+  f.ledger.finishPayout(serial, 'BLOCKED');
   f.api.authorizePayout = async () => { f.runs.authorizations++; return { authorized: true }; };
   f.stage = async (_, authorize) => {
     await authorize();
@@ -237,7 +237,7 @@ test('selected paid receipt can recover on the same phone as a different unresol
   assert.equal(recovery.startedAt, 300);
   f.ledger = new Ledger(f.ledger.directory);
   assert.equal((await prepareOrRecoverPayout(f)).id, selected.id);
-  f.ledger.setPayout(serial, undefined);
+  f.ledger.finishPayout(serial, 'RECEIPT_SAVED');
   assert.deepEqual(f.ledger.payoutFor(serial), old);
   assert.equal(f.runs.sends, 0);
 });

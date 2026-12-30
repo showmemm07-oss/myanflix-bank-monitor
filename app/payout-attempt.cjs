@@ -28,7 +28,7 @@ async function prepareOrRecoverPayout({ ledger, serial, account, api, active, st
       const exact = await api.payoutAttemptStatus(paymentAccountId, existing.id);
       if (!active()) return;
       if (exact.job === null && exact.state === 'SETTLED') {
-        ledger.setPayout(serial, undefined);
+        ledger.finishPayout(serial, exact.state);
         return;
       }
     }
@@ -76,7 +76,7 @@ async function prepareOrRecoverPayout({ ledger, serial, account, api, active, st
     save({
       reportPending: true,
       reason: pending.dispatchIntent ? unconfirmed :
-        error instanceof PayoutCheckError ? error.message : 'The KBZPay screen could not be verified.',
+        error instanceof PayoutCheckError ? error.message : 'The phone screen could not be verified.',
     });
   }
   return pending;
@@ -95,7 +95,7 @@ async function reportPayoutCheckpoint(api, ledger, serial, pending) {
     state = status.job?.id === pending.id ? 'READY' : status.state;
   }
   if (['RECEIPT_SAVED', 'SETTLED', 'BLOCKED', 'CLOSED'].includes(state) && !pending.evidence) {
-    ledger.setPayout(serial, undefined);
+    ledger.finishPayout(serial, state);
     return;
   }
   // Let the idempotent receipt endpoint confirm the exact transaction even if a

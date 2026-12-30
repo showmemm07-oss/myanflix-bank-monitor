@@ -106,6 +106,21 @@ class Ledger {
     });
   }
 
+  // WavePay's PIN, encrypted, and the highest amount that is paid with it. Only
+  // the amount is left when the PIN may not be typed again.
+  wavePin({ baseUrl, paymentAccountId }) {
+    return this.state.settings.wavePins?.[digest('wavepay-pin', baseUrl, paymentAccountId)];
+  }
+
+  setWavePin({ baseUrl, paymentAccountId }, saved) {
+    const key = digest('wavepay-pin', baseUrl, paymentAccountId);
+    this.change(({ settings }) => {
+      settings.wavePins ??= {};
+      if (saved) settings.wavePins[key] = saved;
+      else delete settings.wavePins[key];
+    }, true);
+  }
+
   accountNote({ baseUrl, paymentAccountId, wallet }) {
     const key = digest('account-note', baseUrl, paymentAccountId);
     return this.state.settings[notesFor(wallet)]?.[key] ?? '';
@@ -133,15 +148,53 @@ class Ledger {
   setPayout(serial, payout) {
     this.change(state => {
       state.payouts ??= {};
-      if (payout) {
-        state.payouts[serial] = payout;
-      } else {
-        const waiting = state.parkedPayouts?.[serial];
-        if (waiting?.length) state.payouts[serial] = waiting.shift();
-        else delete state.payouts[serial];
-        if (waiting && !waiting.length) delete state.parkedPayouts[serial];
-      }
+      state.payouts[serial] = payout;
     }, true);
+  }
+
+  // Ends the payout on this phone and keeps, in the list of withdrawals, how the
+  // server says it ended. A later attempt takes the line of an earlier one.
+  finishPayout(serial, outcome) {
+    const payout = this.payoutFor(serial);
+    const done = { ...this.withdrawalRow(serial, payout), outcome };
+    // Once it asked to pay, a payout carries a reason that tells staff to look
+    // for the payment. Blocked means that there is none.
+    if (outcome === 'BLOCKED' && !payout.dispatchIntent) done.reason = payout.reason;
+    this.change(state => {
+      state.withdrawals = [...(state.withdrawals ?? []).filter(row => row.id !== done.id), done];
+      const waiting = state.parkedPayouts?.[serial];
+      if (waiting?.length) state.payouts[serial] = waiting.shift();
+      else delete state.payouts[serial];
+      if (waiting && !waiting.length) delete state.parkedPayouts[serial];
+    }, true);
+  }
+
+  withdrawalRow(serial, payout) {
+    const { id, withdrawalId = id, baseUrl, paymentAccountId, recipientName, phoneNumber, amount } = payout;
+    const paired = this.accountOn(serial);
+    const account = paired?.paymentAccountId === paymentAccountId ? paired : undefined;
+    return {
+      id: withdrawalId, baseUrl, paymentAccountId, phoneSerial: serial,
+      accountLabel: account?.accountLabel, wallet: account?.wallet,
+      recipientName, phoneNumber, amount, startedAt: payout.startedAt ?? payout.readyAt,
+      txCode: payout.txCode, occurredAt: payout.occurredAt, evidence: payout.evidence,
+    };
+  }
+
+  // Every withdrawal a phone here has worked on, one line for each: the payouts
+  // that are still open, then the ones that ended.
+  withdrawals() {
+    const { payouts = {}, parkedPayouts = {}, withdrawals = [] } = this.state;
+    const line = (serial, payout) => ({
+      ...this.withdrawalRow(serial, payout),
+      needsPerson: Boolean(payout.receiptNeedsReview || payout.evidenceConflict),
+    });
+    const open = Object.entries(payouts).map(([serial, payout]) => line(serial, payout));
+    for (const [serial, waiting] of Object.entries(parkedPayouts)) {
+      open.push(...waiting.map(payout => ({ ...line(serial, payout), parked: true })));
+    }
+    const openIds = new Set(open.map(row => row.id));
+    return [...open, ...withdrawals.filter(row => !openIds.has(row.id))];
   }
 
   selectReceiptRecovery(serial, job) {
@@ -372,6 +425,10 @@ class Ledger {
 
   saveEvidence(token, data) {
     writeAtomic(this.evidenceFile(token), data);
+  }
+
+  readEvidence(token) {
+    return fs.readFileSync(this.evidenceFile(token));
   }
 }
 

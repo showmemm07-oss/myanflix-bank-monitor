@@ -13,6 +13,7 @@ const { createDepositMonitor } = require('./deposit-performance.cjs');
 const { bankAppState, openBankApp } = require('./bank-apps.cjs');
 const { KBZPAY, WAVEPAY, WALLETS } = require('./wallets.cjs');
 const { createWaveMonitor } = require('./wavepay-monitor.cjs');
+const wavepayPayout = require('./wavepay-payout.cjs');
 const phone = require('./phone.cjs');
 
 const ORIGIN = 'bank-monitor://desktop';
@@ -23,7 +24,17 @@ const MAX_SCREENSHOT = 5 * 1024 * 1024;
 const PAYOUT_POLL_INTERVAL = 5_000;
 const APP_CHECK_INTERVAL = 5_000;
 const PAYOUT_RECEIPT_WINDOW = 30 * 60_000;
-const WAITING_FOR_PIN = 'KBZPay is waiting for PIN entry on this phone';
+
+// What a payout does on the phone, in each bank app. Claiming it, asking the
+// server for permission and sending the receipt are the same for both.
+const PAYOUT_STEPS = {
+  [KBZPAY.id]: {
+    stage: phone.stagePayout,
+    captureReceipt: phone.capturePayoutReceipt,
+    dismissReceipt: phone.dismissPayoutReceipt,
+  },
+  [WAVEPAY.id]: wavepayPayout,
+};
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'bank-monitor', privileges: { standard: true, secure: true, supportFetchAPI: true } },
@@ -116,6 +127,13 @@ function snapshot() {
     phoneName: ledger.phoneNameFor(row.phoneSerial),
     hasEvidence: Boolean(evidence || row.evidenceUploaded),
   }));
+  const withdrawals = ledger.withdrawals().map(({ evidence, ...row }) => ({
+    ...row,
+    ...(!row.outcome && openPayoutState(row)),
+    phoneName: ledger.phoneNameFor(row.phoneSerial),
+    walletName: WALLETS[row.wallet]?.name,
+    hasReceipt: Boolean(evidence),
+  }));
   const devices = new Map(phoneStatus.phones.map(device => [device.serial, device]));
   const knownSerials = new Set([
     ...pairings.map(pairing => pairing.phoneSerial),
@@ -146,7 +164,11 @@ function snapshot() {
       : monitoring && connected && receipt?.transportId === device.transportId
         ? receipt?.label
         : undefined;
-    const payoutStatus = connected && kbzpay ? payoutChecks.get(device.serial)?.label : undefined;
+    const payout = connected && pairing ? payoutChecks.get(device.serial) : undefined;
+    const payoutNow = payout?.paymentAccountId === pairing?.paymentAccountId ? payout : undefined;
+    // During a payout the PIN is away for a moment. That is no reason to worry.
+    const wavePin = pairing && !kbzpay ? ledger.wavePin(pairing) : undefined;
+    const pinFailed = Boolean(wavePin && !wavePin.encrypted && !payoutNow?.staging);
     const app = connected && pairing ? appCheckFor(device, pairing) : undefined;
     return {
       ...device,
@@ -157,10 +179,13 @@ function snapshot() {
         state: app.state === 'open' && wave?.needsPerson ? 'attention' : app.state,
         opening: app.opening,
       },
-      pinSaved: Boolean(kbzpay && ledger.encryptedAccountPin(pairing)),
+      pinSaved: Boolean(kbzpay ? ledger.encryptedAccountPin(pairing) : wavePin && !pinFailed),
+      pinUpTo: wavePin?.upTo,
+      pinFailed,
       tap: tap && { label: tap.label, nextAt: tap.nextAt },
       receiptStatus,
-      payoutStatus,
+      payoutStatus: payoutNow?.label,
+      payoutNeedsPerson: Boolean(payoutNow?.needsPerson),
     };
   });
   return {
@@ -180,7 +205,17 @@ function snapshot() {
     serverStatus,
     syncing: activeSync,
     rows,
+    withdrawals,
   };
+}
+
+// What happens to a withdrawal that is still open, in the words of its phone's card.
+function openPayoutState({ phoneSerial, parked, needsPerson }) {
+  if (!phoneStatus.phones.some(device => device.serial === phoneSerial && device.state === 'device')) {
+    return { reason: 'This phone is not connected.', needsPerson: true };
+  }
+  const check = parked ? undefined : payoutChecks.get(phoneSerial);
+  return { reason: check?.label, needsPerson: Boolean(needsPerson || check?.needsPerson) };
 }
 
 function register(name, handler) {
@@ -235,18 +270,26 @@ function installHandlers() {
     ledger.setPhoneName(phoneSerial, name);
     return snapshot();
   });
-  register('save-account-pin', async ({ phoneSerial, paymentAccountId, baseUrl, pin }) => {
-    const account = linkedAccount(phoneSerial);
-    if (account.paymentAccountId !== paymentAccountId || account.baseUrl !== baseUrl) {
+  register('save-account-pin', async ({ phoneSerial, paymentAccountId, baseUrl, pin, upTo }) => {
+    const account = ledger.accountOn(phoneSerial);
+    if (account?.paymentAccountId !== paymentAccountId || account.baseUrl !== baseUrl) {
       throw new Error('The phone’s paired account changed. Reopen its PIN settings.');
     }
+    const wave = account.wallet === WAVEPAY.id;
+    const savedPin = () => (wave ? ledger.wavePin(account)?.encrypted : ledger.encryptedAccountPin(account));
+    const savePin = encrypted => {
+      if (wave) ledger.setWavePin(account, encrypted && { encrypted, upTo });
+      else ledger.setEncryptedAccountPin(account, encrypted);
+    };
     if (pin === null) {
-      ledger.setEncryptedAccountPin(account, undefined);
+      savePin(undefined);
       return snapshot();
     }
     if (typeof pin !== 'string' || !/^\d{1,16}$/.test(pin)) throw new Error('Enter the PIN using digits only.');
+    if (wave && pin.length !== 4) throw new Error('A WavePay PIN has 4 digits.');
+    if (wave && !(Number.isSafeInteger(upTo) && upTo > 0)) throw new Error('Enter the amount in whole kyats.');
 
-    const prior = ledger.encryptedAccountPin(account);
+    const prior = savedPin();
     let encrypted;
     try {
       if (
@@ -260,15 +303,11 @@ function installHandlers() {
     } catch {
       throw new Error('Unlock your computer’s credential store before saving the PIN.');
     }
-    const current = ledger.pairingFor(phoneSerial);
-    if (
-      current?.paymentAccountId !== paymentAccountId ||
-      current.baseUrl !== baseUrl ||
-      ledger.encryptedAccountPin(account) !== prior
-    ) {
+    const current = ledger.accountOn(phoneSerial);
+    if (current?.paymentAccountId !== paymentAccountId || current.baseUrl !== baseUrl || savedPin() !== prior) {
       throw new Error('The PIN or paired account changed. Reopen its PIN settings.');
     }
-    ledger.setEncryptedAccountPin(account, encrypted);
+    savePin(encrypted);
     return snapshot();
   });
   register('save-account-note', ({ baseUrl, paymentAccountId, notes }) => {
@@ -365,6 +404,11 @@ function installHandlers() {
       return snapshot();
     }),
   );
+  register('withdrawal-receipt', id => {
+    const evidence = ledger.withdrawals().find(row => row.id === id)?.evidence;
+    if (!evidence) throw new Error('This withdrawal has no receipt picture.');
+    return `data:image/png;base64,${ledger.readEvidence(evidence).toString('base64')}`;
+  });
   register('open-bank-apps', openBankApps);
   register('set-monitoring', value => {
     if (monitoring !== (value === true)) monitoringGeneration++;
@@ -770,29 +814,69 @@ function scheduleTap({ serial, transportId }) {
   });
 }
 
+// The saved PIN for a WavePay payout, or nothing when a person has to type it.
+// It is forgotten right before it is typed, and only comes back once WavePay has
+// paid. So a wrong PIN is never typed a second time, not even after a restart.
+async function wavePinFor(account, amount) {
+  const { encrypted, upTo } = ledger.wavePin(account) ?? {};
+  if (!encrypted || !(Number(amount) <= upTo)) return;
+  let digits;
+  try {
+    ({ result: digits } = await safeStorage.decryptStringAsync(Buffer.from(encrypted, 'base64')));
+  } catch {
+    return;
+  }
+  return {
+    digits,
+    forget() {
+      // A person can have changed or removed it a moment ago.
+      const now = ledger.wavePin(account);
+      if (now?.encrypted !== encrypted || now.upTo !== upTo) return false;
+      ledger.setWavePin(account, { upTo });
+      return true;
+    },
+    restore() {
+      const now = ledger.wavePin(account);
+      if (now && !now.encrypted) ledger.setWavePin(account, { ...now, encrypted });
+    },
+  };
+}
+
 function schedulePayout({ serial, transportId }) {
-  const account = ledger.pairingFor(serial);
+  const account = ledger.accountOn(serial);
 
   if (!token || !account) return;
+  const { name } = WALLETS[account.wallet];
+  const steps = PAYOUT_STEPS[account.wallet];
+  const waitingForPin = `${name} is waiting for PIN entry on this phone`;
   let pending = ledger.payoutFor(serial);
   if (pending && (pending.baseUrl !== account.baseUrl || pending.paymentAccountId !== account.paymentAccountId)) {
     return;
   }
   const previous = payoutChecks.get(serial);
-  const uniquelyPaired = () => !ledger.state.settings.pairings.some(other =>
+  const uniquelyPaired = () => !ledger.pairedAccounts().some(other =>
     other.baseUrl === account.baseUrl && other.paymentAccountId === account.paymentAccountId && other.phoneSerial !== serial);
   if (!pending && !uniquelyPaired()) {
-    payoutChecks.set(serial, { label: 'Pair this payout account with one phone before preparing a transfer' });
+    payoutChecks.set(serial, {
+      paymentAccountId: account.paymentAccountId,
+      label: 'Pair this payout account with one phone before preparing a transfer',
+    });
     return;
   }
   if (previous?.running || previous?.nextAt > Date.now()) return;
-  const check = { label: previous?.label, running: true };
+  const sameAccount = previous?.paymentAccountId === account.paymentAccountId;
+  const check = {
+    paymentAccountId: account.paymentAccountId,
+    label: sameAccount ? previous.label : undefined,
+    needsPerson: sameAccount && previous.needsPerson,
+    running: true,
+  };
   payoutChecks.set(serial, check);
   const connection = syncGeneration;
   const monitoringSession = monitoringGeneration;
   const pairingSession = pairingGenerations.get(serial);
   const active = () => {
-    const pairing = ledger.pairingFor(serial);
+    const pairing = ledger.accountOn(serial);
     return monitoring && monitoringGeneration === monitoringSession && syncGeneration === connection &&
       pairingGenerations.get(serial) === pairingSession && Boolean(connectedDevice(serial, transportId)) &&
       pairing?.paymentAccountId === account.paymentAccountId && pairing.baseUrl === account.baseUrl &&
@@ -804,11 +888,14 @@ function schedulePayout({ serial, transportId }) {
       const api = server();
       pending = await prepareOrRecoverPayout({
         ledger, serial, account, api, active,
-        needsSelection: () => { check.label = 'Several withdrawals await receipts · select the paid transfer in MyanFlix admin'; },
+        needsSelection: () => {
+          check.label = 'Several withdrawals await receipts · select the paid transfer in MyanFlix admin';
+          check.needsPerson = false;
+        },
         stage: async (job, authorizeDispatch) => {
           const canSend = () => active() && uniquelyPaired();
           if (!canSend()) throw new phone.PayoutCheckError('The payout account pairing changed.');
-          check.label = 'Checking a KBZPay payout';
+          check.label = `Checking a ${name} payout`;
           check.staging = true;
           let stage;
           try {
@@ -819,21 +906,27 @@ function schedulePayout({ serial, transportId }) {
               phoneModel: account.model,
               hasAccountNotes: Boolean(ledger.accountNote(account)),
             };
-            stage = await withPhone(serial, () => phone.stagePayout(serial, transportId, request, canSend, authorizeDispatch));
+            const savedPin = () => wavePinFor(account, job.amount);
+            stage = await withPhone(serial, () =>
+              steps.stage(serial, transportId, request, canSend, authorizeDispatch, savedPin),
+            );
           } finally {
             check.staging = false;
           }
-          if (stage?.pinPromptVisible) check.label = WAITING_FOR_PIN;
+          if (stage?.pinPromptVisible) Object.assign(check, { label: waitingForPin, needsPerson: true });
         },
       });
-      if (!pending) return;
-      let pinPromptVisible = false;
+      if (!pending) {
+        if (check.needsPerson) Object.assign(check, { label: undefined, needsPerson: false });
+        return;
+      }
+      let waitingFor;
       const canHaveReceipt = !pending.reason || pending.dispatchIntent || pending.protocolVersion !== 2;
       if (canHaveReceipt && !pending.evidence && active()) {
         const result = await withPhone(serial, () =>
-          phone.capturePayoutReceipt(serial, pending, active, PAYOUT_RECEIPT_WINDOW),
+          steps.captureReceipt(serial, pending, active, PAYOUT_RECEIPT_WINDOW),
         ).catch(() => undefined);
-        pinPromptVisible = result?.pinPromptVisible === true;
+        waitingFor = result?.pinPromptVisible === true ? waitingForPin : result?.waitingFor;
         if ((result?.needsReview || (result?.png && result.png.length > MAX_SCREENSHOT)) && !pending.receiptNeedsReview) {
           pending = { ...pending, receiptNeedsReview: true, receiptReviewPending: true };
           ledger.setPayout(serial, pending);
@@ -849,9 +942,10 @@ function schedulePayout({ serial, transportId }) {
           ledger.setPayout(serial, pending);
         }
       }
+      check.needsPerson = Boolean(waitingFor);
       if (pending.evidence && !pending.screenReleased && active()) {
         const idleScreen = await withPhone(serial, () =>
-          phone.dismissPayoutReceipt(serial, transportId, pending, active),
+          steps.dismissReceipt(serial, transportId, pending, active),
         ).catch(() => undefined);
         if (idleScreen && active()) {
           // Evidence and the upload job are already on disk. The phone can
@@ -878,9 +972,9 @@ function schedulePayout({ serial, transportId }) {
         );
         check.label = 'Payout receipt saved';
         const resumed = !pending.screenReleased && active() && await withPhone(serial, () =>
-          phone.dismissPayoutReceipt(serial, transportId, pending, active),
+          steps.dismissReceipt(serial, transportId, pending, active),
         ).catch(() => undefined);
-        ledger.setPayout(serial, undefined);
+        ledger.finishPayout(serial, 'RECEIPT_SAVED');
         if (resumed && active()) {
           scheduleReceiptCapture(connectedDevice(serial, transportId), true);
         }
@@ -893,7 +987,7 @@ function schedulePayout({ serial, transportId }) {
         if (pending.receiptNeedsReview && !pending.receiptReviewPending) {
           const status = await api.payoutAttemptStatus(pending.paymentAccountId, pending.id);
           if (!status.job && ['BLOCKED', 'CLOSED', 'SETTLED', 'RECEIPT_SAVED'].includes(status.state)) {
-            ledger.setPayout(serial, undefined);
+            ledger.finishPayout(serial, status.state);
             check.label = 'Payout reconciliation completed';
             return;
           }
@@ -903,11 +997,11 @@ function schedulePayout({ serial, transportId }) {
           pending = { ...pending, receiptReviewPending: false };
           ledger.setPayout(serial, pending);
         }
-        if (pinPromptVisible) check.label = WAITING_FOR_PIN;
+        if (waitingFor) check.label = waitingFor;
         else if (pending.receiptNeedsReview || receiptOverdue) {
-          check.label = 'KBZPay payout receipt needs review';
-        } else check.label = 'Payout prepared · waiting for the KBZPay receipt';
-        if (pending.expectedTxCode) check.label = 'Open the selected outgoing KBZPay receipt on this phone';
+          check.label = `${name} payout receipt needs review`;
+        } else check.label = `Payout prepared · waiting for the ${name} receipt`;
+        if (pending.expectedTxCode) check.label = `Open the selected outgoing ${name} receipt on this phone`;
       }
     } catch (error) {
       if (error.status === 404 && !pending) return;
@@ -940,6 +1034,7 @@ async function checkPhones() {
     const { serial, transportId } = device;
     void checkBankApp(device);
     if (ledger.wavePairingFor(serial)) {
+      schedulePayout(device);
       waveMonitor.check(device);
       continue;
     }
@@ -1036,6 +1131,7 @@ async function launch() {
     withPhone,
     connectedDevice,
     isMonitoring: () => monitoring,
+    payoutOwnsScreen,
     pictureShows,
     sync,
   });

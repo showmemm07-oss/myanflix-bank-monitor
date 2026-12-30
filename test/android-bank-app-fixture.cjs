@@ -57,12 +57,13 @@ function waveReply(phone, command, save) {
     return `${wavepay.pageXml(wave)}UI hierchary dumped to: /dev/tty`;
   }
   if (command === 'screencap -p') return wavepay.screenPicture(phone);
-  if (/^input (?:tap|swipe|keyevent KEYCODE_BACK)\b/.test(command))
-    return save({ wave: wavepay.press(phone, command) });
+  if (/^input (?:tap|swipe|text|keyevent KEYCODE_BACK)\b/.test(command)) return save(wavepay.press(phone, command));
 }
 
 function reply(phone, command, save) {
   const { app = {}, locked, asleep } = phone;
+  // A cable that comes loose: from now on this command does not reach the phone.
+  if (phone.refuses && command.startsWith(phone.refuses)) return;
   const answer = waveReply(phone, command, save);
   if (answer !== undefined) return answer;
   if (command.startsWith('dumpsys activity -p ')) return activities(app, command.split(' ')[3]);

@@ -10,10 +10,36 @@ const bankDateTime = new Intl.DateTimeFormat('en-CA', {
 });
 const money = new Intl.NumberFormat('en', { maximumFractionDigits: 2 });
 
-let data = { rows: [], accounts: [], phones: [], pairings: [], monitoring: true };
-let filter = 'all';
-let page = 0;
-let renderedRows;
+let data = { rows: [], withdrawals: [], accounts: [], phones: [], pairings: [], monitoring: true };
+// The window's two lists. The tabs above them choose which one shows, and each
+// keeps its own filter, search and page.
+const lists = [
+  {
+    id: 'payment',
+    rows: () => data.rows,
+    filters: { all: () => true, review: isAttention, queue: isQueued, matched: row => row.status === 'matched' },
+    words: row => [row.txCode, row.counterparty, row.counterpartyAccount, row.text],
+    time: row => row.occurredAt || row.postedAt || row.capturedAt,
+    draw: paymentRow,
+    count: number => `${number.toLocaleString()} payment${number === 1 ? '' : 's'} tracked`,
+    allAccounts: 'All receiving accounts',
+    none: ['No payments yet', 'Payment alerts will appear here when a phone is connected.'],
+    noneFound: ['No payments found', 'Try a different receiving account, search or payment status.'],
+  },
+  {
+    id: 'withdrawal',
+    rows: () => data.withdrawals,
+    filters: { all: () => true, review: row => row.needsPerson, unsent: row => row.outcome === 'BLOCKED', approved: isApproved },
+    words: row => [row.txCode, row.recipientName, row.phoneNumber],
+    time: row => row.occurredAt || row.startedAt,
+    draw: withdrawalRow,
+    count: number => `${number.toLocaleString()} withdrawal${number === 1 ? '' : 's'}`,
+    allAccounts: 'All paying accounts',
+    none: ['No withdrawals yet', 'A withdrawal appears here when a phone starts to pay it.'],
+    noneFound: ['No withdrawals found', 'Try a different paying account, search or status.'],
+  },
+].map(list => ({ ...list, filter: 'all', page: 0 }));
+let shownList = lists[0];
 let selectedPayment;
 let receipt;
 let toastTimer;
@@ -33,6 +59,10 @@ function element(tag, value, className) {
   if (value !== undefined) node.textContent = value;
   if (className) node.className = className;
   return node;
+}
+
+function amountOf(row) {
+  return row.amount == null ? '—' : `${money.format(row.amount)} MMK`;
 }
 
 function stamp(date) {
@@ -66,6 +96,20 @@ function badge(row) {
 
 function isAttention(row) { return ['unassigned', 'needs-receipt', 'ambiguous', 'rejected'].includes(row.status); }
 function isQueued(row) { return row.status === 'queued' || row.detailsPending || (row.screenshotWanted && row.hasEvidence && !row.evidenceUploaded); }
+
+function isApproved(row) { return ['RECEIPT_SAVED', 'SETTLED'].includes(row.outcome); }
+
+// How a withdrawal stands: the words and the color of its badge, and why. It has
+// no outcome while its payout is open.
+function withdrawalState(row) {
+  if (isApproved(row)) {
+    return { label: 'Approved', color: 'matched', note: row.hasReceipt ? undefined : 'Finished in MyanFlix admin.' };
+  }
+  if (row.outcome === 'BLOCKED') return { label: 'Not sent', color: 'rejected', note: row.reason ?? 'The bank did not pay.' };
+  if (row.outcome) return { label: 'Closed', color: 'closed', note: 'Closed in MyanFlix admin.' };
+  if (!row.needsPerson) return { label: 'In progress', color: 'queued', note: row.reason };
+  return { label: 'Needs a person', color: 'needs-receipt', note: row.reason ?? 'Check this payment in MyanFlix admin.' };
+}
 
 function phoneName(device) {
   return `${device.name || device.model || 'Samsung'} · ${device.serial}`;
@@ -141,8 +185,8 @@ function renderDashboardPhones() {
   const signature = JSON.stringify(phones.map(device => [
     device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
     device.pairing && walletStatus(device), device.listening === false ? device.label : undefined,
-    device.pairing?.paymentAccountId, device.pairing?.baseUrl, device.pinSaved,
-    device.receiptStatus, device.tap?.label, device.payoutStatus, device.pairing?.notes,
+    device.pairing?.paymentAccountId, device.pairing?.baseUrl, device.pinSaved, device.pinUpTo, device.pinFailed,
+    device.receiptStatus, device.tap?.label, device.payoutStatus, device.payoutNeedsPerson, device.pairing?.notes,
   ]));
   if (signature === renderedDashboardPhones) return;
   renderedDashboardPhones = signature;
@@ -178,18 +222,26 @@ function renderDashboardPhones() {
     }
     const note = pairing.notes;
     if (note) details.append(element('span', note, 'secondary account-note-text'));
-    if (pairing.wallet === 'kbzpay') {
-      const pin = element('button', device.pinSaved ? 'PIN saved · Manage' : 'PIN not saved · Add', 'text-button');
-      pin.type = 'button';
-      pin.setAttribute('aria-label', `${pin.textContent} for ${device.name || phoneName(device)}`);
-      pin.addEventListener('click', () => {
-        openSettings(device.serial);
-        openAccountPin(device);
-      });
-      details.append(pin);
+    if (device.pinFailed) {
+      details.append(element(
+        'span',
+        'WavePay did not confirm the payment after the saved PIN. Check the phone, then add the PIN again.',
+        'wallet-warning',
+      ));
     }
+    const upTo = device.pinUpTo ? ` · pays up to ${money.format(device.pinUpTo)} Ks` : '';
+    const pin = element('button', device.pinSaved ? `PIN saved${upTo} · Manage` : 'PIN not saved · Add', 'text-button');
+    pin.type = 'button';
+    pin.setAttribute('aria-label', `${pin.textContent} for ${device.name || phoneName(device)}`);
+    pin.addEventListener('click', () => {
+      openSettings(device.serial);
+      openAccountPin(device);
+    });
+    details.append(pin);
     if (device.receiptStatus) details.append(element('span', device.receiptStatus, 'secondary'));
-    if (device.payoutStatus) details.append(element('span', device.payoutStatus, 'secondary'));
+    if (device.payoutStatus) {
+      details.append(element('span', device.payoutStatus, device.payoutNeedsPerson ? 'wallet-warning' : 'secondary'));
+    }
     item.append(header, walletPanel(pairing.walletName, walletStatus(device), details));
     return item;
   }));
@@ -263,49 +315,59 @@ function render() {
   }
   if ($('receipt-dialog').open) renderReceiptPhones();
   if ($('import-dialog').open) fillImportOptions();
-  for (const button of document.querySelectorAll('[data-filter]')) {
-    button.setAttribute('aria-pressed', button.dataset.filter === filter ? 'true' : 'false');
-    button.classList.toggle('chosen', button.dataset.filter === filter);
-  }
+  $('payment-actions').hidden = shownList.id !== 'payment';
+  lists.forEach(renderList);
+}
+
+function renderList(list) {
+  const part = name => $(`${list.id}-${name}`);
+  const everything = list.rows();
+  const shown = list === shownList;
+  part('list').hidden = !shown;
+  part('tab').setAttribute('aria-pressed', shown ? 'true' : 'false');
+  part('tab').classList.toggle('chosen', shown);
+  // The other list is out of sight, so its tab says when it needs a person.
+  const waiting = everything.filter(list.filters.review).length;
+  part('alert').hidden = waiting === 0;
+  part('alert').textContent = waiting;
+  part('alert').setAttribute('aria-label', ` · ${waiting} need${waiting === 1 ? 's' : ''} attention`);
 
   const accountOptions = new Map();
-  for (const row of data.rows) {
+  for (const row of everything) {
     if (row.paymentAccountId && row.accountLabel) accountOptions.set(row.paymentAccountId, row.accountLabel);
   }
   for (const pairing of data.pairings) accountOptions.set(pairing.paymentAccountId, pairing.accountLabel);
-  const accountFilter = $('account-filter');
-  fillOptions(accountFilter, [...accountOptions.entries()], 'All receiving accounts');
-  const rows = accountFilter.value ? data.rows.filter(row => row.paymentAccountId === accountFilter.value) : data.rows;
-  $('payment-count').textContent = `${rows.length.toLocaleString()} payment${rows.length === 1 ? '' : 's'} tracked`;
-  $('count-all').textContent = rows.length;
-  $('count-review').textContent = rows.filter(isAttention).length;
-  $('count-queue').textContent = rows.filter(isQueued).length;
-  $('count-matched').textContent = rows.filter(row => row.status === 'matched').length;
+  const accountFilter = part('account-filter');
+  fillOptions(accountFilter, [...accountOptions.entries()], list.allAccounts);
+  const rows = accountFilter.value ? everything.filter(row => row.paymentAccountId === accountFilter.value) : everything;
+  part('count').textContent = list.count(rows.length);
+  for (const button of part('list').querySelectorAll('[data-filter]')) {
+    const { filter } = button.dataset;
+    button.querySelector('span').textContent = rows.filter(list.filters[filter]).length;
+    button.setAttribute('aria-pressed', filter === list.filter ? 'true' : 'false');
+    button.classList.toggle('chosen', filter === list.filter);
+  }
 
-  const term = $('search').value.trim().toLowerCase();
-  const tests = { review: isAttention, queue: isQueued, matched: row => row.status === 'matched' };
-  const visible = rows.filter(row => {
-    if (tests[filter] && !tests[filter](row)) return false;
-    return !term || [row.txCode, row.counterparty, row.counterpartyAccount, row.text]
-      .some(value => value?.toLowerCase().includes(term));
-  }).sort((a, b) => (b.occurredAt || b.postedAt || b.capturedAt).localeCompare(a.occurredAt || a.postedAt || a.capturedAt));
+  const term = part('search').value.trim().toLowerCase();
+  const found = row => !term || list.words(row).some(value => value?.toLowerCase().includes(term));
+  const visible = rows.filter(row => list.filters[list.filter](row) && found(row))
+    .sort((a, b) => new Date(list.time(b)) - new Date(list.time(a)));
 
-  $('empty').hidden = visible.length > 0;
-  $('empty-title').textContent = data.rows.length ? 'No payments found' : 'No payments yet';
-  $('empty-copy').textContent = data.rows.length
-    ? 'Try a different receiving account, search or payment status.'
-    : 'Payment alerts will appear here when a phone is connected.';
-  page = Math.min(page, Math.max(0, Math.ceil(visible.length / PAGE_SIZE) - 1));
-  const from = page * PAGE_SIZE;
+  const [emptyTitle, emptyCopy] = everything.length ? list.noneFound : list.none;
+  part('empty').hidden = visible.length > 0;
+  part('empty-title').textContent = emptyTitle;
+  part('empty-copy').textContent = emptyCopy;
+  list.page = Math.min(list.page, Math.max(0, Math.ceil(visible.length / PAGE_SIZE) - 1));
+  const from = list.page * PAGE_SIZE;
   const slice = visible.slice(from, from + PAGE_SIZE);
-  $('paging').hidden = visible.length <= PAGE_SIZE;
-  $('page-label').textContent = `${from + 1}–${from + slice.length} of ${visible.length}`;
-  $('previous').disabled = page === 0;
-  $('next').disabled = from + PAGE_SIZE >= visible.length;
+  part('paging').hidden = visible.length <= PAGE_SIZE;
+  part('page-label').textContent = `${from + 1}–${from + slice.length} of ${visible.length}`;
+  part('previous').disabled = list.page === 0;
+  part('next').disabled = from + PAGE_SIZE >= visible.length;
   const signature = JSON.stringify(slice);
-  if (signature !== renderedRows) {
-    $('payment-rows').replaceChildren(...slice.map(paymentRow));
-    renderedRows = signature;
+  if (signature !== list.drawn) {
+    part('rows').replaceChildren(...slice.map(list.draw));
+    list.drawn = signature;
   }
 }
 
@@ -319,7 +381,7 @@ function paymentRow(row) {
   const account = element('td', row.accountLabel || 'Awaiting pairing');
   const sender = element('td', row.counterparty || '—');
   if (row.counterpartyAccount) sender.append(element('span', row.counterpartyAccount, 'row-sub mono'));
-  const amount = element('td', row.amount == null ? '—' : `${money.format(row.amount)} MMK`, 'money');
+  const amount = element('td', amountOf(row), 'money');
   const status = element('td');
   status.append(badge(row));
   const action = element('td');
@@ -328,6 +390,29 @@ function paymentRow(row) {
   view.addEventListener('click', () => openPayment(row.id));
   action.append(view);
   tr.append(when, code, account, sender, amount, status, action);
+  return tr;
+}
+
+function withdrawalRow(row) {
+  const tr = document.createElement('tr');
+  const when = element('td', stamp(row.occurredAt || row.startedAt));
+  if (!row.occurredAt) when.append(element('span', 'Started', 'row-sub'));
+  const code = element('td');
+  code.append(element('span', row.txCode ?? '—', 'mono'));
+  if (row.txCode) code.append(element('span', `Last six · ${row.txCode.slice(-6)}`, 'row-sub mono'));
+  const receiver = element('td', row.recipientName || '—');
+  if (row.phoneNumber) receiver.append(element('span', row.phoneNumber, 'row-sub mono'));
+  const { label, color, note } = withdrawalState(row);
+  const status = element('td', undefined, 'withdrawal-status');
+  status.append(element('span', label, `badge ${color}`));
+  if (note) status.append(element('span', note, 'row-sub'));
+  const action = element('td');
+  const view = element('button', 'View', 'text-button');
+  view.setAttribute('aria-label', `View withdrawal ${row.txCode || stamp(row.startedAt)}`);
+  view.addEventListener('click', () => openWithdrawal(row.id));
+  action.append(view);
+  tr.append(when, code, element('td', row.accountLabel || '—'), receiver,
+    element('td', amountOf(row), 'money'), status, action);
   return tr;
 }
 
@@ -392,7 +477,7 @@ function renderSettingsPhones(preferred) {
     rename.setAttribute('aria-label', `Rename ${phoneName(device)}`);
     rename.addEventListener('click', () => openPhoneName(device));
     actions.append(rename);
-    if (device.pairing?.wallet === 'kbzpay') {
+    if (device.pairing) {
       const pin = element('button', device.pinSaved ? 'Manage PIN' : 'Add PIN', 'text-button');
       pin.type = 'button';
       pin.setAttribute('aria-label', `${device.pinSaved ? 'Manage' : 'Add'} PIN for ${device.pairing.accountLabel}`);
@@ -417,17 +502,28 @@ function openPhoneName(device) {
 function openAccountPin(device) {
   closePhoneName();
   const form = $('account-pin-form');
-  const { baseUrl, paymentAccountId, accountLabel } = device.pairing;
+  const { baseUrl, paymentAccountId, accountLabel, wallet, walletName } = device.pairing;
+  const { pin, upTo } = form.elements;
+  const wave = wallet === 'wavepay';
   editingPinAccount = { phoneSerial: device.serial, baseUrl, paymentAccountId };
   form.reset();
   $('account-pin-title').textContent = `${device.name || phoneName(device)} · ${accountLabel}`;
-  $('account-pin-note').textContent = device.pinSaved
-    ? 'PIN saved on this computer. Enter a new PIN to replace it.'
-    : 'The PIN is saved locally using your computer’s credential protection.';
+  $('account-pin-label').textContent = `${walletName} PIN`;
+  pin.pattern = wave ? '[0-9]{4}' : '[0-9]+';
+  pin.maxLength = wave ? 4 : 16;
+  $('account-pin-limit').hidden = !wave;
+  if (device.pinUpTo) upTo.value = device.pinUpTo;
+  $('account-pin-note').textContent = [
+    device.pinSaved
+      ? 'PIN saved on this computer. Enter a new PIN to replace it.'
+      : 'The PIN is saved locally using your computer’s credential protection.',
+    wave && 'Bank Monitor types it on the phone by itself, up to this amount. For more, a person types it. If WavePay does not accept it, Bank Monitor stops using it.',
+  ].filter(Boolean).join(' ');
   $('save-account-pin').textContent = device.pinSaved ? 'Replace PIN' : 'Save PIN';
-  $('remove-account-pin').hidden = !device.pinSaved;
+  $('remove-account-pin').hidden = !device.pinSaved && !device.pinFailed;
   form.hidden = false;
-  form.elements.pin.focus();
+  form.scrollIntoView({ block: 'nearest' });
+  pin.focus();
 }
 
 function closeAccountPin() {
@@ -437,7 +533,7 @@ function closeAccountPin() {
   form.hidden = true;
 }
 
-function changeAccountPin(button, pin) {
+function changeAccountPin(button, pin, upTo) {
   const account = editingPinAccount;
   if (!account) return;
   const form = $('account-pin-form');
@@ -446,7 +542,7 @@ function changeAccountPin(button, pin) {
   form.reset();
   void action(button, async () => {
     try {
-      data = await api('save-account-pin', { ...account, pin });
+      data = await api('save-account-pin', { ...account, pin, upTo });
       if (editingPinAccount === account) closeAccountPin();
       message(pin === null ? 'Saved PIN removed.' : 'PIN saved on this computer.');
     } finally {
@@ -532,8 +628,7 @@ function openPayment(id) {
   if (!row) return;
   selectedPayment = row;
   const target = $('payment-detail');
-  const list = element('dl', undefined, 'details');
-  const fields = [
+  const list = detailList([
     ['Txn ID', row.txCode], ['Last six', row.txCode?.slice(-6)], ['Receiving account', row.accountLabel],
     ['Phone', row.phoneName ? `${row.phoneName} · ${row.phoneSerial}` : row.phoneSerial],
     ['Bank time', row.occurredAt && `${stamp(row.occurredAt)} Yangon`],
@@ -541,8 +636,7 @@ function openPayment(id) {
     ['Amount', row.amount && `${money.format(row.amount)} MMK`], ['Sender', row.counterparty],
     ['Sender account', row.counterpartyAccount], ['Source', row.source],
     ['Receipt image', row.evidenceUploaded ? 'On file in MyanFlix' : row.hasEvidence ? 'Saved on this desktop' : '—'],
-  ];
-  for (const [label, value] of fields) list.append(element('dt', label), element('dd', value || '—'));
+  ]);
   const heading = element('div', undefined, 'detail-status');
   heading.append(badge(row));
   if (row.reason) heading.append(element('p', row.reason, 'secondary'));
@@ -581,6 +675,55 @@ function openPayment(id) {
   if (actions.childNodes.length) target.append(actions);
   $('detail-title').textContent = 'Payment details';
   $('payment-dialog').showModal();
+}
+
+function detailList(fields) {
+  const list = element('dl', undefined, 'details');
+  for (const [label, value] of fields) list.append(element('dt', label), element('dd', value || '—'));
+  return list;
+}
+
+function openWithdrawal(id) {
+  const row = data.withdrawals.find(withdrawal => withdrawal.id === id);
+  if (!row) return;
+  const { label, color, note } = withdrawalState(row);
+  const heading = element('div', undefined, 'detail-status');
+  heading.append(element('span', label, `badge ${color}`));
+  if (note) heading.append(element('p', note, 'secondary'));
+  if (row.outcome === 'BLOCKED') {
+    heading.append(element('p', 'No money was sent. To try again, choose Retry payout check in MyanFlix admin.', 'secondary'));
+  }
+  const body = element('div', undefined, 'withdrawal-detail');
+  body.append(detailList([
+    ['Txn ID', row.txCode], ['Last six', row.txCode?.slice(-6)],
+    ['Paid from', [row.accountLabel, row.walletName].filter(Boolean).join(' · ')],
+    ['Phone', row.phoneName ? `${row.phoneName} · ${row.phoneSerial}` : row.phoneSerial],
+    ['Bank time', row.occurredAt && `${stamp(row.occurredAt)} Yangon`],
+    ['Started', row.startedAt && `${stamp(row.startedAt)} Yangon`],
+    ['Amount', amountOf(row)],
+    ['Receiver', row.recipientName], ['Receiver account', row.phoneNumber],
+  ]));
+  if (row.hasReceipt) body.append(receiptPicture(row));
+  $('payment-detail').replaceChildren(heading, body);
+  $('detail-title').textContent = 'Withdrawal details';
+  $('payment-dialog').showModal();
+}
+
+// The picture of a withdrawal's receipt. A click makes it larger, or small again.
+function receiptPicture(row) {
+  const button = element('button', undefined, 'receipt-picture');
+  button.type = 'button';
+  button.setAttribute('aria-pressed', 'false');
+  button.addEventListener('click', () => {
+    button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+  });
+  const image = element('img');
+  image.alt = `Receipt ${row.txCode}`;
+  button.append(image);
+  api('withdrawal-receipt', row.id).then(source => { image.src = source; }, () => {
+    button.replaceWith(element('p', 'The picture is not on this computer. See it in MyanFlix admin.', 'secondary'));
+  });
+  return button;
 }
 
 function drawReceiptForm(values = {}, readOnly = false) {
@@ -646,13 +789,18 @@ function fillImportOptions() {
 for (const close of document.querySelectorAll('[data-close]')) {
   close.addEventListener('click', () => close.closest('dialog').close());
 }
-for (const button of document.querySelectorAll('[data-filter]')) {
-  button.addEventListener('click', () => { filter = button.dataset.filter; page = 0; render(); });
+for (const list of lists) {
+  const on = (control, event, change) => control.addEventListener(event, () => { change(); render(); });
+  const firstPage = () => { list.page = 0; };
+  on($(`${list.id}-tab`), 'click', () => { shownList = list; });
+  for (const button of $(`${list.id}-list`).querySelectorAll('[data-filter]')) {
+    on(button, 'click', () => { list.filter = button.dataset.filter; firstPage(); });
+  }
+  on($(`${list.id}-search`), 'input', firstPage);
+  on($(`${list.id}-account-filter`), 'change', firstPage);
+  on($(`${list.id}-previous`), 'click', () => { list.page -= 1; });
+  on($(`${list.id}-next`), 'click', () => { list.page += 1; });
 }
-$('search').addEventListener('input', () => { page = 0; render(); });
-$('account-filter').addEventListener('change', () => { page = 0; render(); });
-$('previous').addEventListener('click', () => { page -= 1; render(); });
-$('next').addEventListener('click', () => { page += 1; render(); });
 $('settings').addEventListener('click', () => openSettings());
 $('setup-button').addEventListener('click', () => openSettings());
 $('manage-phones').addEventListener('click', () => openSettings());
@@ -683,7 +831,8 @@ $('cancel-phone-name').addEventListener('click', closePhoneName);
 $('cancel-account-pin').addEventListener('click', closeAccountPin);
 $('account-pin-form').addEventListener('submit', event => {
   event.preventDefault();
-  changeAccountPin(event.submitter, event.currentTarget.elements.pin.value);
+  const { pin, upTo } = event.currentTarget.elements;
+  changeAccountPin(event.submitter, pin.value, upTo.valueAsNumber);
 });
 $('remove-account-pin').addEventListener('click', event => changeAccountPin(event.currentTarget, null));
 $('phone-name-form').addEventListener('submit', event => {

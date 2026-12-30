@@ -66,40 +66,76 @@
       <button class="btn primary" id="setup-button">Open setup</button>
     </aside>
 
-    <section aria-labelledby="payments-title" class="payments">
+    <section aria-label="Payments and withdrawals" class="payments">
       <div class="payments-heading">
-        <div><h2 id="payments-title">Incoming payments</h2><p id="payment-count" class="secondary">0 payments tracked</p></div>
-        <div class="payment-actions">
+        <div class="list-tabs">
+          <h2><button class="list-tab chosen" id="payment-tab">Incoming payments<span class="tab-alert" id="payment-alert" hidden></span></button></h2>
+          <h2><button class="list-tab" id="withdrawal-tab">Withdrawals<span class="tab-alert" id="withdrawal-alert" hidden></span></button></h2>
+        </div>
+        <div class="payment-actions" id="payment-actions">
           <button class="btn" id="import">Paste receipts</button>
           <button class="btn primary" id="capture">Read phone receipt</button>
         </div>
       </div>
-      <div class="table-tools">
-        <nav class="filters" aria-label="Payment status">
-          <button class="filter chosen" data-filter="all">All <span id="count-all">0</span></button>
-          <button class="filter" data-filter="review">Needs attention <span id="count-review">0</span></button>
-          <button class="filter" data-filter="queue">Queued <span id="count-queue">0</span></button>
-          <button class="filter" data-filter="matched">Matched <span id="count-matched">0</span></button>
-        </nav>
-        <div class="table-inputs">
-          <select id="account-filter" aria-label="Filter payments by receiving account"><option value="">All receiving accounts</option></select>
-          <input type="search" id="search" placeholder="Search Txn ID or sender" aria-label="Search payments">
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th scope="col">Bank time <small>Yangon</small></th><th scope="col">Txn ID</th><th scope="col">Receiving account</th><th scope="col">Sender</th><th scope="col" class="money">Amount</th><th scope="col">Bank Match</th><th scope="col"><span class="visually-hidden">View payment</span></th></tr></thead>
-          <tbody id="payment-rows"></tbody>
-        </table>
-        <div id="empty" class="empty">
-          <div class="empty-icon" aria-hidden="true">
-            <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l3-4h10l3 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Zm0 5h4l2 3h4l2-3h4"/></svg>
+      <div id="payment-list">
+        <p id="payment-count" class="secondary list-count">0 payments tracked</p>
+        <div class="table-tools">
+          <nav class="filters" aria-label="Payment status">
+            <button class="filter chosen" data-filter="all">All <span>0</span></button>
+            <button class="filter" data-filter="review">Needs attention <span>0</span></button>
+            <button class="filter" data-filter="queue">Queued <span>0</span></button>
+            <button class="filter" data-filter="matched">Matched <span>0</span></button>
+          </nav>
+          <div class="table-inputs">
+            <select id="payment-account-filter" aria-label="Filter payments by receiving account"><option value="">All receiving accounts</option></select>
+            <input type="search" id="payment-search" placeholder="Search Txn ID or sender" aria-label="Search payments">
           </div>
-          <h3 id="empty-title">No payments yet</h3><p id="empty-copy">Payment alerts will appear here when the phone is connected.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Bank time <small>Yangon</small></th><th scope="col">Txn ID</th><th scope="col">Receiving account</th><th scope="col">Sender</th><th scope="col" class="money">Amount</th><th scope="col">Bank Match</th><th scope="col"><span class="visually-hidden">View payment</span></th></tr></thead>
+            <tbody id="payment-rows"></tbody>
+          </table>
+          <div id="payment-empty" class="empty">
+            <div class="empty-icon" aria-hidden="true">
+              <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l3-4h10l3 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Zm0 5h4l2 3h4l2-3h4"/></svg>
+            </div>
+            <h3 id="payment-empty-title">No payments yet</h3><p id="payment-empty-copy">Payment alerts will appear here when the phone is connected.</p>
+          </div>
+        </div>
+        <div id="payment-paging" class="paging" hidden>
+          <button class="btn" id="payment-previous">Previous</button><span class="secondary" id="payment-page-label"></span><button class="btn" id="payment-next">Next</button>
         </div>
       </div>
-      <div id="paging" class="paging" hidden>
-        <button class="btn" id="previous">Previous</button><span class="secondary" id="page-label"></span><button class="btn" id="next">Next</button>
+      <div id="withdrawal-list" hidden>
+        <p id="withdrawal-count" class="secondary list-count">0 withdrawals</p>
+        <div class="table-tools">
+          <nav class="filters" aria-label="Withdrawal status">
+            <button class="filter chosen" data-filter="all">All <span>0</span></button>
+            <button class="filter" data-filter="review">Needs attention <span>0</span></button>
+            <button class="filter" data-filter="unsent">Not sent <span>0</span></button>
+            <button class="filter" data-filter="approved">Approved <span>0</span></button>
+          </nav>
+          <div class="table-inputs">
+            <select id="withdrawal-account-filter" aria-label="Filter withdrawals by paying account"><option value="">All paying accounts</option></select>
+            <input type="search" id="withdrawal-search" placeholder="Search Txn ID or receiver" aria-label="Search withdrawals">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Bank time <small>Yangon</small></th><th scope="col">Txn ID</th><th scope="col">Paid from</th><th scope="col">Receiver</th><th scope="col" class="money">Amount</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">View withdrawal</span></th></tr></thead>
+            <tbody id="withdrawal-rows"></tbody>
+          </table>
+          <div id="withdrawal-empty" class="empty">
+            <div class="empty-icon" aria-hidden="true">
+              <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l3-4h10l3 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Zm0 5h4l2 3h4l2-3h4"/></svg>
+            </div>
+            <h3 id="withdrawal-empty-title">No withdrawals yet</h3><p id="withdrawal-empty-copy">A withdrawal appears here when a phone starts to pay it.</p>
+          </div>
+        </div>
+        <div id="withdrawal-paging" class="paging" hidden>
+          <button class="btn" id="withdrawal-previous">Previous</button><span class="secondary" id="withdrawal-page-label"></span><button class="btn" id="withdrawal-next">Next</button>
+        </div>
       </div>
     </section>
   </main>
@@ -128,7 +164,8 @@
       </form>
       <form id="account-pin-form" aria-labelledby="account-pin-title" hidden>
         <h4 id="account-pin-title"></h4>
-        <label>KBZPay PIN <input name="pin" type="password" inputmode="numeric" pattern="[0-9]+" maxlength="16" autocomplete="off" required></label>
+        <label><span id="account-pin-label"></span> <input name="pin" type="password" inputmode="numeric" autocomplete="off" required></label>
+        <label id="account-pin-limit" hidden>Highest amount in Ks that is paid without a person <input name="upTo" type="number" min="1" step="1" value="50000" required></label>
         <p id="account-pin-note" class="secondary">Saved securely on this computer.</p>
         <div class="dialog-actions">
           <button class="btn" id="remove-account-pin" type="button" hidden>Remove saved PIN</button>
@@ -176,7 +213,7 @@
   </dialog>
 
   <dialog id="payment-dialog">
-    <div class="dialog-head"><h2 id="detail-title">Payment details</h2><button class="close" data-close aria-label="Close payment">×</button></div>
+    <div class="dialog-head"><h2 id="detail-title">Payment details</h2><button class="close" data-close aria-label="Close details">×</button></div>
     <div class="dialog-section" id="payment-detail"></div>
   </dialog>
 

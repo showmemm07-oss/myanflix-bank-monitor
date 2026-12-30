@@ -82,6 +82,9 @@ function screenItems(xml) {
       id: attributes['resource-id']?.split('/')[1],
       type,
       label: attributes['content-desc'] || attributes.text || '',
+      text: attributes.text ?? '',
+      hint: attributes.hint ?? '',
+      enabled: attributes.enabled !== 'false',
       secret: attributes.password === 'true',
       clickable: attributes.clickable === 'true' || attributes['long-clickable'] === 'true' || /Button/.test(type),
       bounds: /^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/.exec(attributes.bounds)?.slice(1).map(Number) ?? [0, 0, 0, 0],
@@ -102,16 +105,17 @@ const middle = ([left, top, right, bottom]) => ({
   y: Math.round((top + bottom) / 2),
 });
 
-// Money that came in, as History lists it under its date. Senders are shown
-// with the last digits of their number only.
+// Money that came in (`rows`) and money that was sent, as History lists them
+// under their date. People are shown with the last digits of their number only.
 function historyRows(items, list) {
   const dates = items.filter(({ label }) => /^\d{1,2} \p{L}{3,9} \d{4}$/u.test(label));
   const rows = [];
+  const sent = [];
   const times = [];
   const lines = [];
   const equal = new Map();
   for (const { label, bounds } of items) {
-    const [, from, money, clock] = label.split('\n');
+    const [, person, money, clock] = label.split('\n');
     const [, sign, amount] = /^([+-]) ?(\d[\d,]*(?:\.\d{1,2})?)$/.exec(money ?? '') ?? [];
     if (!amount || !/^\d{1,2}:\d{2} [AP]M$/i.test(clock ?? '')) continue;
     const [, top, , bottom] = bounds;
@@ -126,20 +130,20 @@ function historyRows(items, list) {
     // The date stays on top of the list while its payments move under it. A row
     // that it covers, or that is cut off at the edge, is not safe to press.
     const start = date ? date.bounds[3] : list[1];
-    if (sign !== '+' || top < start || bottom > list[3] || bottom - top < 80) continue;
-    rows.push({
+    if (top < start || bottom > list[3] || bottom - top < 80) continue;
+    (sign === '+' ? rows : sent).push({
       name: `${name} ${equal.get(name)}`,
-      digits: /\*(\d+)\)$/.exec(from)?.[1],
+      digits: /\*(\d+)\)$/.exec(person)?.[1],
       amount: kyat(amount),
       time,
       ...middle(bounds),
     });
   }
-  return { rows, lines, oldest: Math.min(...times) };
+  return { rows, sent, lines, oldest: Math.min(...times) };
 }
 
-// The values on a payment's own page. The sender writes the note, so that line
-// is never read.
+// The values on a payment's own page, of money that came in or was sent. The
+// sender writes the note, so that line is never read.
 function paymentDetails(items) {
   const lines = items
     .map(({ label }) => label.split('\n').map(line => line.trim()))
@@ -153,6 +157,8 @@ function paymentDetails(items) {
     txCode: /^\d{6,20}$/.test(txCode ?? '') ? txCode : undefined,
     status: value('Status'),
     amount: received && kyat(received),
+    sentAmount: /^- ?(\d[\d,]*(?:\.\d{1,2})?) Ks$/.exec(value('Amount') ?? '')?.[1],
+    receiver: value('Receiver'),
     occurredAt: historyTime(value('Date & Time')?.replace('•', ' ')),
     counterparty: sender?.replace(/ ?\([^()]*\)$/, '').slice(0, 200) || undefined,
   };
@@ -161,20 +167,26 @@ function paymentDetails(items) {
 function pageOf(xml) {
   const items = screenItems(xml);
   if (!items.some(item => item.app === WAVEPAY.packageName)) throw new ReceiptScreenError('Open WavePay on this phone');
-  if (items.some(item => item.secret)) return { kind: 'sign-in' };
+  if (items.some(item => item.secret)) return { kind: 'sign-in', items };
   const shows = label => items.some(item => item.label === label);
   const tile = items.find(item => item.id === 'tvMiniApp' && item.label === 'History')?.parent;
   if (tile?.clickable && items.some(item => item.id === 'tvAmount')) {
-    return { kind: 'home', history: middle(tile.bounds), items };
+    const sendMoney = items.find(item => item.id === 'tvMiniApp' && item.label === 'Send Money')?.parent;
+    return {
+      kind: 'home',
+      items,
+      history: middle(tile.bounds),
+      sendMoney: sendMoney?.clickable ? middle(sendMoney.bounds) : undefined,
+    };
   }
   const list = items.find(item => item.type.endsWith('ScrollView'))?.bounds;
   if (list && shows('History') && items.some(item => item.type.endsWith('EditText'))) {
-    return { kind: 'history', list, ...historyRows(items, list) };
+    return { kind: 'history', list, items, ...historyRows(items, list) };
   }
   if (shows('Details') && items.some(item => item.label.startsWith('Transaction ID\n'))) {
-    return { kind: 'details', payment: paymentDetails(items) };
+    return { kind: 'details', items, payment: paymentDetails(items) };
   }
-  return { kind: items.some(item => /\b(?:PIN|passcode|password)\b/i.test(item.label)) ? 'sign-in' : 'other' };
+  return { kind: items.some(item => /\b(?:PIN|passcode|password)\b/i.test(item.label)) ? 'sign-in' : 'other', items };
 }
 
 // A page only a person can leave: a sign-in, an advert or a transfer someone is
@@ -228,8 +240,8 @@ async function openedPage(serial, active, isOpen) {
 
 // Always goes in from Home. A list that was left open does not show payments
 // that came in later.
-async function openHistory(serial, active) {
-  let page = await readPage(serial);
+async function openHistory(serial, active, page) {
+  page ??= await readPage(serial);
   if (page.kind === 'details') {
     await back(serial, active);
     page = await openedPage(serial, active, opened => opened.kind === 'history' || isHome(opened));
@@ -342,4 +354,21 @@ async function keepWavePayAwake(serial, active) {
   return 'Screen tapped';
 }
 
-module.exports = { keepWavePayAwake, nextRow, pageOf, parseWaveAlerts, readReceipts, waveAlerts };
+module.exports = {
+  back,
+  isPayment,
+  keepWavePayAwake,
+  middle,
+  nextRow,
+  openHistory,
+  openedPage,
+  pageOf,
+  parseWaveAlerts,
+  paymentDetails,
+  press,
+  readPage,
+  readReceipts,
+  tap,
+  wake,
+  waveAlerts,
+};

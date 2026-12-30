@@ -18,7 +18,16 @@ const PICTURE_WINDOW = 24 * 60 * 60_000;
 
 // Watches the phones that hold a WavePay account. Everything KBZPay does stays
 // in main.cjs and never runs for these phones.
-function createWaveMonitor({ ledger, withPhone, connectedDevice, isMonitoring, pictureShows, sync, now = Date.now }) {
+function createWaveMonitor({
+  ledger,
+  withPhone,
+  connectedDevice,
+  isMonitoring,
+  payoutOwnsScreen,
+  pictureShows,
+  sync,
+  now = Date.now,
+}) {
   const phones = new Map();
 
   // What is known about a phone while it stays connected and keeps its account.
@@ -139,7 +148,7 @@ function createWaveMonitor({ ledger, withPhone, connectedDevice, isMonitoring, p
   // One thing at a time on the screen: receipts first, then the tap that keeps
   // the phone awake.
   function useScreen(serial, state, account) {
-    if (state.busy) return;
+    if (state.busy || payoutOwnsScreen(serial)) return;
     const receipts = now() >= state.receiptsAt && rowsWithoutReceipt(account).length > 0;
     if (!receipts && now() < state.tapAt) return;
     state.busy = receipts ? 'receipts' : 'tap';

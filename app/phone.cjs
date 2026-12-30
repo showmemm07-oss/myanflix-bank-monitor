@@ -1360,6 +1360,7 @@ module.exports = {
   PayoutCheckError,
   stagePayout,
   sameRecipient,
+  normalizedName,
   kyatMinor,
   receiptFields,
   capturePayoutReceipt,

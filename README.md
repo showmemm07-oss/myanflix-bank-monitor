@@ -1,6 +1,6 @@
 # MyanFlix Bank Monitor
 
-The Electron app reads incoming KBZPay and WavePay payment alerts from Samsung phones over USB and submits complete receipts to MyanFlix Bank Match. It can also open the bank app on every connected phone. Withdrawals are prepared on KBZPay phones only.
+The Electron app reads incoming KBZPay and WavePay payment alerts from Samsung phones over USB and submits complete receipts to MyanFlix Bank Match. It can also open the bank app on every connected phone. It prepares withdrawals too, on a phone with the same bank app as the customer’s account.
 
 ## Start on this Mac
 
@@ -31,9 +31,27 @@ The local launcher reads the Bank Monitor token from the adjacent backend's `.en
 
 - Keep WavePay in **English**, signed in and on its **Home** page, with its notifications on. Bank Monitor knows WavePay's own words in English only.
 - A **Money Received** alert gives the amount, the sender's number and the full Transaction ID. Bank Monitor then opens **History**, opens that payment, checks that its page shows the same ID and amount, saves a picture and returns to Home. This takes about 15 seconds.
-- Inside WavePay it presses History, a received payment, Back and an empty spot on Home, and nothing else. It never types. On any other page, for example while someone sends money, it waits and says so on the phone's card.
+- To read payments it presses History, a received payment, Back and an empty spot on Home, and nothing else. On any other page, for example while someone sends money, it waits and says so on the phone's card.
 - When a payment's page cannot be opened within a minute, for example because the phone is locked, the payment is sent with what the alert says. MyanFlix then shows it for review, and the picture follows once the phone is ready.
 - When the page shows another amount or a status other than SUCCESS, the payment is not sent. It waits under **Needs attention** for a person.
+
+## WavePay withdrawals
+
+- In MyanFlix admin, choose **Prepare payout** on a WavePay withdrawal and pick the paying account. Bank Monitor opens **Send Money** on that phone, fills in the number, the amount and the note, and goes on to the PIN page. This takes about a minute.
+- Before the PIN it compares WavePay’s last page with the request: the name, the number, the amount, the note, an active account and no fee. When something differs it goes back to Home, nothing is paid, and the admin shows the reason.
+- **Without a saved PIN, a person types it on the phone.** The phone’s card then says so in orange. To stop here, go back to Home without typing it. About two minutes later the admin asks staff to check the payout.
+- **With a saved PIN, Bank Monitor types it.** Add it with **PIN not saved · Add** on the phone’s card, together with the highest amount that may be paid without a person. Above that amount a person still types the PIN. Leave the phone alone while Bank Monitor pays.
+- The PIN is kept encrypted on this computer. It is never sent to MyanFlix and never shown. Bank Monitor types it on WavePay’s own PIN page only, right after the check above.
+- A saved PIN is typed once. When WavePay does not show **Successful** after it, Bank Monitor stops using it, so that WavePay does not lock the account. The card asks for a person: check the phone, finish or cancel the payment there, and add the PIN again.
+- After the PIN, Bank Monitor saves a picture of WavePay’s **Successful** page, goes back to Home, and MyanFlix approves the withdrawal. When someone has already left that page, it finds the payment in History.
+- WavePay sends whole kyats only. Payments that come in during a payout are read after it.
+
+## The list of withdrawals
+
+- **Withdrawals**, beside **Incoming payments**, lists every withdrawal that a phone here has worked on, for KBZPay and WavePay: the bank time and Txn ID, the paying account, the receiver, the amount and the status. A withdrawal that is tried again keeps its one line.
+- The status is **In progress**, **Needs a person** (for example to type the PIN), **Approved**, **Not sent** with the reason, or **Closed** when staff ended it in MyanFlix admin. For **Not sent** no money has left the account. The number on a tab tells how many of its lines need attention.
+- **View** opens the details with the picture of the receipt. Click the picture to make it larger.
+- The list and its pictures are kept on this computer. MyanFlix admin has all withdrawals, also the ones that staff paid by hand.
 
 ## Payments
 
